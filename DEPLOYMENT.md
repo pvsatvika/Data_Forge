@@ -65,7 +65,19 @@ flowchart TD
 
 ---
 
-## 3. Local Development & Migration Commands
+## 3. Runtime Pinning, Lockfile & Local Development Commands
+
+### Render Backend Runtime & Build Configuration (Root Directory: `backend`)
+- **Python runtime pin:** `backend/.python-version` (`3.11.9`). Also set `PYTHON_VERSION=3.11.9` in **Render Dashboard → Environment** so production matches local development instead of defaulting to Python 3.14.
+- **Build Command (uses reproducible lockfile with Windows-only markers):**
+  ```bash
+  pip install --upgrade pip && pip install -r requirements.lock
+  ```
+- **Start Command:**
+  ```bash
+  python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+  ```
+- **Health Check Path:** `/api/v1/health`
 
 ### Run Database Migrations (Uses `DIRECT_DATABASE_URL`, `public` schema only)
 ```powershell
@@ -117,7 +129,7 @@ npm run build:neon
 
 ## 6. Rollback Strategy
 
-Data Forge has completed the production deployment to Neon (`b3c35d7`). Production authentication is verified; full end-to-end production workflow verification is pending.
+Data Forge has completed the initial production deployment to Neon (`268e18c` frontend auth fix live). Production authentication, upload, storage, AI analysis, and cleaning plan generation are verified; full end-to-end production workflow verification is pending deployment of the dtype-safety, runtime-pinning, and UI warning release.
 
 1. Preserve the pre-migration commit (`dbb0e24`) and legacy Supabase environment variables/project untouched for at least 14 days as rollback insurance.
 2. For the complete coordinated Render + Vercel rollback procedure, backup steps (`pg_dump`), and post-rollback checklist, see [docs/ROLLBACK_PLAN.md](docs/ROLLBACK_PLAN.md).

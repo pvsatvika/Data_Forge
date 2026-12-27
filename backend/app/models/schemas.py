@@ -141,6 +141,7 @@ class CleaningPlanResponse(BaseModel):
     status: str
     transformations: List[TransformationPlanItem]
     risk_summary: RiskSummary
+    warnings: List[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     approved_at: Optional[datetime] = None
 

@@ -138,6 +138,7 @@ export interface CleaningPlanResponse {
   status: string;
   transformations: TransformationPlanItem[];
   risk_summary: RiskSummary;
+  warnings?: string[];
   created_at: string;
   approved_at?: string;
 }

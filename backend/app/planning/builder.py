@@ -21,12 +21,14 @@ class CleaningPlanBuilder:
         Enforces type compatibility for numeric/categorical columns and calculates RiskSummary.
         """
         validated_items: List[TransformationPlanItem] = []
-        col_types = column_types or {}
+        plan_warnings: List[str] = []
+        effective_col_types: Dict[str, str] = dict(column_types or {})
+        user_selected = selected_transformations is not None
         low_cnt = 0
         med_cnt = 0
         high_cnt = 0
 
-        if selected_transformations is not None:
+        if user_selected:
             items_to_process = selected_transformations
         else:
             items_to_process = [
@@ -42,32 +44,37 @@ class CleaningPlanBuilder:
             ]
 
         for rec in items_to_process:
-            col_type = col_types.get(rec.column, "")
+            op_name = rec.operation.strip().lower()
+            col_type = effective_col_types.get(rec.column, "")
             try:
-                # Enforce transformation registry validation with column type checks
-                get_transformation_function(rec.operation)
+                # Enforce transformation registry validation against the EFFECTIVE column type
+                # (accounts for earlier convert_type steps in the same plan)
+                get_transformation_function(op_name)
                 validated_params = validate_transformation_parameters(
-                    rec.operation, rec.parameters, rec.reason, column_type=col_type
+                    op_name,
+                    rec.parameters,
+                    rec.reason,
+                    column_type=col_type,
+                    column_name=rec.column,
                 )
-            except ValueError:
-                # Auto-correct fill_missing for numeric columns if string constant was provided by LLM
-                is_numeric_col = col_type.lower() in ("float", "integer", "int", "numeric", "number", "double")
-                if rec.operation.strip().lower() == "fill_missing" and is_numeric_col:
-                    rec_reason_lower = (rec.reason or "").lower()
-                    strat = "mean" if "mean" in rec_reason_lower else "median"
-                    try:
-                        validated_params = validate_transformation_parameters(
-                            rec.operation, {"strategy": strat}, rec.reason, column_type=col_type
-                        )
-                    except ValueError:
-                        continue
-                else:
-                    # Reject un-allowlisted or uncorrectable parameter recommendations
-                    continue
+            except ValueError as exc:
+                if user_selected:
+                    # Surface actionable error for explicit user selections instead of silently
+                    # mutating or dropping incompatible parameters
+                    raise ValueError(f"Invalid transformation '{op_name}' on column '{rec.column}': {exc}")
+                # For raw LLM recommendations, skip incompatible items and surface clearly in warnings
+                plan_warnings.append(
+                    f"Skipped AI recommendation '{op_name}' on column '{rec.column}': {exc}"
+                )
+                continue
+
+            # Track sequential dtype changes so downstream steps validate against the live dtype
+            if op_name == "convert_type" and rec.column:
+                effective_col_types[rec.column] = str(validated_params.get("target_type", col_type))
 
             item = TransformationPlanItem(
                 column=rec.column,
-                operation=rec.operation,
+                operation=op_name,
                 reason=rec.reason,
                 confidence=rec.confidence,
                 risk=rec.risk,
@@ -97,5 +104,6 @@ class CleaningPlanBuilder:
             analysis_id=analysis.analysis_id,
             status="draft",
             transformations=validated_items,
-            risk_summary=risk_summary
+            risk_summary=risk_summary,
+            warnings=plan_warnings,
         )

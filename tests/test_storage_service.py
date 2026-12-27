@@ -134,3 +134,54 @@ def test_storage_service_rejects_path_traversal(tmp_path):
     for bad_key in ("../etc/passwd", "datasets/../../secret.env", "a\x00b.csv"):
         with pytest.raises(StorageServiceError):
             storage.upload_bytes_sync(bad_key, b"bad")
+
+
+def test_storage_service_quoted_or_invalid_endpoint_raises_sanitized_error(caplog):
+    bad_endpoint = '"https://sensitive-endpoint.storage.us-east-2.aws.neon.tech"'
+    storage = StorageService(
+        storage_mode="s3",
+        endpoint_url=bad_endpoint,
+        access_key_id="super_secret_access_key_id",
+        secret_access_key="super_secret_access_key_value",
+        region_name="us-east-2",
+        bucket_name="data-forge-datasets",
+    )
+    with caplog.at_level("ERROR"):
+        with pytest.raises(StorageServiceError) as exc_info:
+            storage.upload_bytes_sync("datasets/ds_q/original/a.csv", b"a,b\n1,2\n", "text/csv")
+
+    assert "invalid" in str(exc_info.value).lower()
+    combined = str(exc_info.value) + " " + caplog.text
+    assert "sensitive-endpoint" not in combined
+    assert "super_secret_access_key_id" not in combined
+    assert "super_secret_access_key_value" not in combined
+    assert "endpoint_has_quotes=True" in caplog.text
+
+
+def test_storage_service_logs_sanitized_client_error(caplog):
+    class FailingS3Client(FakeS3Client):
+        def put_object(self, Bucket, Key, Body, ContentType="application/octet-stream"):
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "Denied secret_value"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+                "PutObject",
+            )
+
+    storage = StorageService(
+        storage_mode="s3",
+        endpoint_url="https://secret-endpoint.example",
+        access_key_id="secret_key_id_123",
+        secret_access_key="secret_value_456",
+        region_name="us-east-2",
+        bucket_name="data-forge-datasets",
+        s3_client=FailingS3Client(),
+    )
+    with caplog.at_level("ERROR"):
+        with pytest.raises(StorageServiceError):
+            storage.upload_bytes_sync("datasets/ds_f/original/a.csv", b"a,b\n1,2\n", "text/csv")
+
+    assert "code=AccessDenied" in caplog.text
+    assert "http_status=403" in caplog.text
+    assert "secret_key_id_123" not in caplog.text
+    assert "secret_value_456" not in caplog.text
+    assert "secret-endpoint.example" not in caplog.text
+    assert "secret_value" not in caplog.text

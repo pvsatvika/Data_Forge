@@ -1,26 +1,27 @@
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple
 import pandas as pd
-import numpy as np
 
 from app.models.schemas import (
     TransformationPlanItem,
     TransformationStats,
     CellDiffRecord,
-    InformationLossSummary
+    InformationLossSummary,
 )
 from app.transformations import get_transformation_function, validate_transformation_parameters
+from app.transformations.registry import infer_logical_type_from_dtype
 from app.loss_estimation.calculator import compute_information_loss_score
 
 MAX_PREVIEW_DIFFS = 50
 
-def run_dry_run_simulation(
+
+def apply_transformations_pipeline(
     df_original: pd.DataFrame,
-    transformations: List[TransformationPlanItem]
-) -> Tuple[InformationLossSummary, List[TransformationStats], List[CellDiffRecord], bool]:
+    transformations: List[TransformationPlanItem],
+) -> Tuple[pd.DataFrame, InformationLossSummary, List[TransformationStats], List[CellDiffRecord], bool]:
     """
-    Run in-memory dry run simulation against a copy of the original dataset.
-    Does NOT modify original uploaded file or original DataFrame object.
-    Calculates transformation statistics, cell diffs, and Information Loss Index.
+    Single deterministic transformation pipeline shared by BOTH dry-run preview and actual execution.
+    Validates every operation against the LIVE Series dtype of each column before executing.
+    Does NOT mutate df_original.
     """
     df_sim = df_original.copy()
     original_row_count = len(df_original)
@@ -36,11 +37,18 @@ def run_dry_run_simulation(
 
     for item in transformations:
         op_func = get_transformation_function(item.operation)
-        validated_params = validate_transformation_parameters(item.operation, item.parameters)
+        live_col_type = infer_logical_type_from_dtype(df_sim[item.column]) if item.column in df_sim.columns else ""
+        validated_params = validate_transformation_parameters(
+            item.operation,
+            item.parameters,
+            item.reason,
+            column_type=live_col_type,
+            column_name=item.column,
+        )
 
         df_before_op = df_sim.copy()
 
-        # Execute transformation on copy
+        # Execute transformation on copy using identical dtype-aware semantics
         df_sim, stats = op_func(df_sim, item.column, validated_params)
 
         affected_rows = stats.get("affected_rows", 0)
@@ -62,7 +70,7 @@ def run_dry_run_simulation(
                 affected_rows=affected_rows,
                 changed_cells=changed_cells,
                 nulls_created=nulls_created,
-                rows_removed=rows_removed
+                rows_removed=rows_removed,
             )
         )
 
@@ -83,7 +91,7 @@ def run_dry_run_simulation(
                         column_name=item.column,
                         old_value=old_val,
                         new_value=new_val,
-                        operation=item.operation
+                        operation=item.operation,
                     )
                 )
 
@@ -95,7 +103,7 @@ def run_dry_run_simulation(
         col_count=col_count,
         rows_removed=total_rows_removed,
         values_nullified=total_values_nullified,
-        cells_changed=total_cells_changed
+        cells_changed=total_cells_changed,
     )
 
     diff_truncated = len(all_cell_diffs) > MAX_PREVIEW_DIFFS
@@ -109,7 +117,19 @@ def run_dry_run_simulation(
         cells_changed=total_cells_changed,
         values_nullified=total_values_nullified,
         columns_affected=sorted(list(affected_columns_set)),
-        estimated_loss_score=loss_score
+        estimated_loss_score=loss_score,
     )
 
-    return loss_summary, transformation_stats, truncated_diffs, diff_truncated
+    return df_sim, loss_summary, transformation_stats, truncated_diffs, diff_truncated
+
+
+def run_dry_run_simulation(
+    df_original: pd.DataFrame,
+    transformations: List[TransformationPlanItem],
+) -> Tuple[InformationLossSummary, List[TransformationStats], List[CellDiffRecord], bool]:
+    """
+    Run in-memory dry run simulation against a copy of the original dataset.
+    Does NOT modify original uploaded file or original DataFrame object.
+    """
+    _, loss_summary, stats, diffs, truncated = apply_transformations_pipeline(df_original, transformations)
+    return loss_summary, stats, diffs, truncated

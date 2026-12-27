@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 import tempfile
 import io
@@ -52,6 +53,7 @@ from app.profiling.profiler import load_dataset_dataframe, profile_dataset_dataf
 from app.ai import SemanticAnalyzer, GroqClient, GroqClientError, ResponseValidationError
 from app.planning import CleaningPlanBuilder
 from app.loss_estimation import run_dry_run_simulation
+from app.loss_estimation.simulator import apply_transformations_pipeline
 from app.validation import run_validation_suite
 from app.versioning import (
     DatasetDeletingError,
@@ -62,6 +64,7 @@ from app.versioning import (
 )
 
 router = APIRouter(tags=["Datasets"])
+logger = logging.getLogger(__name__)
 
 def get_user_dataset_or_404(
     dataset_id: str,
@@ -144,7 +147,8 @@ async def upload_dataset(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(e)
         )
-    except Exception:
+    except Exception as exc:
+        logger.error("Unexpected storage persistence error during upload: error_type=%s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to persist dataset file in storage."
@@ -417,12 +421,18 @@ async def create_cleaning_plan(
     analysis_response = SemanticAnalysisResponse.model_validate(json.loads(db_analysis.result_json))
     plan_id = f"plan_{uuid.uuid4().hex[:12]}"
 
-    plan_response = CleaningPlanBuilder.build_plan_from_analysis(
-        analysis_response,
-        plan_id,
-        column_types=column_types,
-        selected_transformations=selected_items
-    )
+    try:
+        plan_response = CleaningPlanBuilder.build_plan_from_analysis(
+            analysis_response,
+            plan_id,
+            column_types=column_types,
+            selected_transformations=selected_items
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc)
+        )
 
     if len(plan_response.transformations) == 0:
         raise HTTPException(
@@ -514,10 +524,16 @@ async def preview_cleaning_plan_dry_run(
 
     df_orig = load_dataset_dataframe(file_bytes, db_dataset.file_type)
 
-    loss_summary, stats_list, cell_diffs, truncated = run_dry_run_simulation(
-        df_original=df_orig,
-        transformations=plan_obj.transformations
-    )
+    try:
+        loss_summary, stats_list, cell_diffs, truncated = run_dry_run_simulation(
+            df_original=df_orig,
+            transformations=plan_obj.transformations
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Dry-run simulation rejected incompatible transformation: {exc}"
+        )
 
     new_status = "awaiting_approval" if plan_obj.risk_summary.requires_approval else "simulated"
     plan_obj.status = new_status
@@ -675,14 +691,13 @@ async def execute_approved_plan(
             detail=f"Failed to create Version 0 Parquet snapshot: {str(e)}"
         )
 
-    _, _, cell_diffs, _ = run_dry_run_simulation(df_orig, plan_obj.transformations)
-
-    df_cleaned = df_orig.copy()
-    for item in plan_obj.transformations:
-        from app.transformations import get_transformation_function, validate_transformation_parameters
-        func = get_transformation_function(item.operation)
-        params = validate_transformation_parameters(item.operation, item.parameters)
-        df_cleaned, _ = func(df_cleaned, item.column, params)
+    try:
+        df_cleaned, _, _, cell_diffs, _ = apply_transformations_pipeline(df_orig, plan_obj.transformations)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Execution rejected incompatible transformation: {exc}"
+        )
 
     profile = profile_dataset_dataframe(df_orig, dataset_id)
     overall_status, checks = run_validation_suite(df_orig, df_cleaned, profile, plan_obj, preview_obj)

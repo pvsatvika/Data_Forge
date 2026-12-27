@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 from pathlib import Path
@@ -8,6 +9,8 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config.settings import settings
+
+logger = logging.getLogger(__name__)
 
 
 class StorageServiceError(Exception):
@@ -50,22 +53,38 @@ class StorageService:
             return self._s3_client
 
         if not self.endpoint_url or not self.access_key_id or not self.secret_access_key or not self.bucket_name:
+            logger.error(
+                "S3 storage configuration incomplete: has_endpoint=%s has_key_id=%s has_secret=%s has_bucket=%s",
+                bool(self.endpoint_url),
+                bool(self.access_key_id),
+                bool(self.secret_access_key),
+                bool(self.bucket_name),
+            )
             raise StorageServiceError("Object storage is not properly configured on the server.")
 
-        self._s3_client = boto3.client(
-            "s3",
-            endpoint_url=self.endpoint_url,
-            region_name=self.region_name,
-            aws_access_key_id=self.access_key_id,
-            aws_secret_access_key=self.secret_access_key,
-            config=Config(
-                s3={"addressing_style": "path"},
-                signature_version="s3v4",
-                connect_timeout=10,
-                read_timeout=30,
-                retries={"max_attempts": 2, "mode": "standard"},
-            ),
-        )
+        try:
+            self._s3_client = boto3.client(
+                "s3",
+                endpoint_url=self.endpoint_url,
+                region_name=self.region_name,
+                aws_access_key_id=self.access_key_id,
+                aws_secret_access_key=self.secret_access_key,
+                config=Config(
+                    s3={"addressing_style": "path"},
+                    signature_version="s3v4",
+                    connect_timeout=10,
+                    read_timeout=30,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                ),
+            )
+        except (ValueError, BotoCoreError, ClientError) as exc:
+            logger.error(
+                "S3 client initialization failed: error_type=%s endpoint_has_quotes=%s endpoint_starts_https=%s",
+                type(exc).__name__,
+                self.endpoint_url.startswith(('"', "'")) or self.endpoint_url.endswith(('"', "'")),
+                self.endpoint_url.startswith("https://"),
+            )
+            raise StorageServiceError("Object storage client configuration is invalid.")
         return self._s3_client
 
     @staticmethod
@@ -130,10 +149,13 @@ class StorageService:
                 return clean_path
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "Unknown")
+                http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                logger.error("S3 put_object failed: code=%s http_status=%s", code, http_status)
                 if code in ("QuotaExceeded", "EntityTooLarge", "InsufficientStorage"):
                     raise StorageServiceError("Object storage capacity limit reached.")
                 raise StorageServiceError("Failed to upload file to object storage.")
-            except BotoCoreError:
+            except BotoCoreError as exc:
+                logger.error("S3 put_object network/core error: error_type=%s", type(exc).__name__)
                 raise StorageServiceError("Network error while uploading to object storage.")
         else:
             local_path = self._resolve_local_path(clean_path)
@@ -155,10 +177,12 @@ class StorageService:
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "Unknown")
                 http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                logger.error("S3 get_object failed: code=%s http_status=%s", code, http_status)
                 if http_status == 404 or code in ("NoSuchKey", "404", "NotFound"):
                     raise StorageServiceError("Requested dataset file was not found in storage.")
                 raise StorageServiceError("Failed to retrieve file from object storage.")
-            except BotoCoreError:
+            except BotoCoreError as exc:
+                logger.error("S3 get_object network/core error: error_type=%s", type(exc).__name__)
                 raise StorageServiceError("Network error while downloading from object storage.")
         else:
             local_path = self._resolve_local_path(clean_path)

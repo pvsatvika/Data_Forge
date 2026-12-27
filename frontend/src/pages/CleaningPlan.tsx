@@ -28,6 +28,7 @@ import {
   ExecutionResponse,
   TransformationPlanItem
 } from '../types';
+import { getPlanWarnings } from '../utils/planWarnings';
 
 export const CleaningPlanPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -267,6 +268,7 @@ export const CleaningPlanPage: React.FC = () => {
   };
 
   const allSelected = recommendations.length > 0 && selectedIndices.size === recommendations.length;
+  const planWarnings = getPlanWarnings(plan);
 
   return (
     <div className="space-y-6">
@@ -462,6 +464,29 @@ export const CleaningPlanPage: React.FC = () => {
             <div className="p-4 bg-amber-500/10 dark:bg-amber-500/20 border border-amber-500/30 rounded-xl flex items-center gap-3 text-amber-600 dark:text-amber-400 text-xs font-mono font-semibold">
               <AlertTriangle className="w-5 h-5 flex-shrink-0 text-amber-600 dark:text-amber-400" />
               <span>Select at least one transformation to proceed to dry run preview.</span>
+            </div>
+          )}
+
+          {/* Skipped / Incompatible AI Recommendations Warning */}
+          {planWarnings.length > 0 && (
+            <div
+              role="alert"
+              className="p-4 bg-amber-500/10 dark:bg-amber-500/15 border border-amber-500/30 rounded-xl flex items-start gap-3 text-amber-800 dark:text-amber-300 text-xs"
+            >
+              <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-1.5">
+                <span className="font-mono font-bold block text-xs uppercase tracking-wide">
+                  EXCLUDED AI RECOMMENDATIONS ({planWarnings.length})
+                </span>
+                <p className="font-sans text-amber-800/90 dark:text-amber-200/90">
+                  The following AI recommendations failed deterministic safety or dtype checks and were excluded from the cleaning plan without altering your data or silently inventing replacement values:
+                </p>
+                <ul className="list-disc pl-5 space-y-1 font-mono text-[11px]">
+                  {planWarnings.map((warning, idx) => (
+                    <li key={idx}>{warning}</li>
+                  ))}
+                </ul>
+              </div>
             </div>
           )}
 

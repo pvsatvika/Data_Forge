@@ -5,7 +5,7 @@
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-000000?logo=vercel)](https://data-forge-phi-six.vercel.app)
 [![Backend API](https://img.shields.io/badge/API-FastAPI%20on%20Render-009688?logo=fastapi)](https://data-forge-h7eg.onrender.com/docs)
 [![Database](https://img.shields.io/badge/Database-Neon%20PostgreSQL-00E599?logo=postgresql)](https://neon.tech)
-[![Tests](https://img.shields.io/badge/Tests-107%20passed%20(local)-2ea44f)](#testing--verified-results)
+[![Tests](https://img.shields.io/badge/Tests-139%20backend%20%2B%2010%20frontend%20passed-2ea44f)](#testing--verified-results)
 
 - **Live Application:** https://data-forge-phi-six.vercel.app
 - **Backend API Base:** https://data-forge-h7eg.onrender.com/api/v1
@@ -215,11 +215,13 @@ A `FAIL` result aborts the version commit and preserves the previous active vers
 ```text
 Data_Forge/
 ├── backend/
+│   ├── .python-version           # Pins Render backend runtime to Python 3.11.9
 │   ├── alembic/                  # Versioned DB migrations (public schema only)
 │   │   └── versions/
 │   │       └── 0001_initial_schema.py
 │   ├── alembic.ini
-│   ├── requirements.txt
+│   ├── requirements.txt          # Top-level dependencies
+│   ├── requirements.lock         # Exact verified lockfile (with win32 markers)
 │   ├── .env.example
 │   └── app/
 │       ├── ai/                   # Groq client, prompt-injection defense, JSON validation
@@ -399,21 +401,23 @@ npm --prefix frontend run build:neon
 npm --prefix frontend audit
 ```
 
-### Verified Local Results (Commit `b3c35d7`)
+### Verified Local Results
 
 | Verification | Result | Notes |
 | :--- | :--- | :--- |
-| **Backend pytest suite** | **`107 passed, 1 warning`** (`3.55s`) | Covers profiling, AI validation/injection defense, strict JWT & cross-user isolation, XLSX zip-bomb & CSV formula guards, atomic quotas, S3 adapter, mid-upload deletion races, versioning, validation, and rollback. One non-blocking `StarletteDeprecationWarning` (`httpx` vs `httpx2`). |
+| **Backend pytest suite** | **`139 passed, 2 warnings`** | Covers profiling, AI validation/injection defense, strict JWT & cross-user isolation, dtype-safe `Int64`/`Float64`/strict `boolean`/`datetime64` transformations, large-integer `>2^53` precision guards, sequential `convert_type` tracking, preview-vs-execution parity, `422` incompatible-plan errors, sanitized `500` CORS handling, XLSX zip-bomb & CSV formula guards, atomic quotas, S3 sanitized logging, mid-upload deletion races, versioning, validation, and rollback. Non-blocking deprecation warnings: `httpx`/`httpx2` and `HTTP_422_UNPROCESSABLE_ENTITY`. |
+| **Frontend auth regression tests** | **`7 passed, 0 failed`** | Reproduces `@neon/auth` opaque cache bug and verifies `X-Force-Fetch` JWT retrieval, `/token` fallback, and fail-closed blocked-cookie behavior (`tests/test_frontend_auth_token.mjs`). |
+| **Frontend plan warning tests** | **`3 passed, 0 failed`** | Verifies `getPlanWarnings()` handling of excluded AI recommendation warnings (`tests/test_frontend_plan_warnings.mjs`). |
 | **Frontend ESLint (`eslint src`)** | **`0 errors, 2 warnings`** | Benign `react-refresh/only-export-components` warnings in `AuthContext.tsx` and `ThemeContext.tsx`. |
 | **TypeScript (`tsc --noEmit`)** | **PASS (exit `0`)** | Zero type errors. |
 | **Frontend builds (`build`, `build:neon`)** | **PASS (exit `0`)** | Non-blocking Vite chunk-size (`>500 kB`) and `zod` comment warnings. |
 | **npm audit (prod & full)** | **`0 vulnerabilities`** | Both exit `0`. |
-| **Python OSV audit** | **`0 / 64` packages vulnerable** | Checked against `api.osv.dev`. |
+| **Python OSV audit** | **`0 / 62` locked packages vulnerable** | Checked against `api.osv.dev` (`0 / 64` dists including `pip`/`setuptools`). |
 
 ### Cloud Verification Status
 
-- **Local Neon integration (pre-cutover):** Verified PostgreSQL connectivity/TLS, `EdDSA` JWKS & live JWT claims, email OTP verification, token refresh, private S3 roundtrip, live Groq inference, concurrent Postgres quota enforcement, cross-user isolation, and full dataset deletion.
-- **Production (`data-forge-phi-six.vercel.app` + `data-forge-h7eg.onrender.com`):** Health check (`status: ok`, `environment: production`), unauthenticated API rejection (`HTTP 401`), and **production authentication are verified**. **Full end-to-end production workflow testing (upload → AI → execute → rollback → delete) is pending.**
+- **Production (`data-forge-phi-six.vercel.app` + `data-forge-h7eg.onrender.com`):** Health check, authentication (`GET /api/v1/datasets → 200`), CSV upload (`POST /api/v1/upload`), Neon S3 persistence, Groq AI analysis, and cleaning plan generation are verified. **Full end-to-end production workflow verification (preview → approve → execute → validation → download → rollback) is pending deployment of these release-preparation fixes.**
+- **Local Neon integration (pre-release):** Verified full 12-stage synthetic ecommerce workflow against live Neon PostgreSQL, Neon S3, and Groq AI (`openai/gpt-oss-120b`), with complete cleanup verified (`0` leftover DB rows/S3 objects). Auth dependency was overridden in-process to a synthetic test user ID for the automated script.
 
 ---
 
