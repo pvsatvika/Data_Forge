@@ -57,7 +57,7 @@ export const LoginPage: React.FC = () => {
       }
 
       clearCachedAuthToken();
-      await refreshSession();
+      await refreshSession(true);
       navigate(from, { replace: true });
     } catch (err: any) {
       setError(formatAuthError(err));

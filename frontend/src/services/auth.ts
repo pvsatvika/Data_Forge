@@ -1,9 +1,39 @@
 import { createAuthClient } from '@neon/neon-js/auth';
 import { BetterAuthReactAdapter } from '@neon/neon-js/auth/react/adapters';
+import {
+  AUTH_TOKEN_UNAVAILABLE_MESSAGE,
+  AuthTokenUnavailableError,
+  isJwtFormat,
+  parseJwtExpMs,
+  resolveJwtFromClient,
+  type MinimalAuthClient,
+} from './authToken';
+
+export {
+  AUTH_TOKEN_UNAVAILABLE_MESSAGE,
+  AuthTokenUnavailableError,
+  isJwtFormat,
+  parseJwtExpMs,
+  resolveJwtFromClient,
+};
 
 const rawNeonAuthUrl = (import.meta.env.VITE_NEON_AUTH_URL || '').trim().replace(/\/+$/, '');
 
 export const isAuthConfigured = Boolean(rawNeonAuthUrl);
+
+let cachedJwt: string | null = null;
+let cachedJwtExpMs = 0;
+
+export function cacheAuthToken(token: string): void {
+  if (!isJwtFormat(token)) return;
+  cachedJwt = token.trim();
+  cachedJwtExpMs = parseJwtExpMs(cachedJwt);
+}
+
+export function clearCachedAuthToken(): void {
+  cachedJwt = null;
+  cachedJwtExpMs = 0;
+}
 
 // Fallback placeholder prevents crash during static render when env is intentionally absent;
 // actual auth calls will fail closed with a clear configuration message.
@@ -13,31 +43,16 @@ export const authClient = createAuthClient(
     adapter: BetterAuthReactAdapter({
       fetchOptions: {
         credentials: 'include',
+        onSuccess: (ctx: { response?: Response }) => {
+          const jwt = ctx?.response?.headers?.get('set-auth-jwt');
+          if (jwt && isJwtFormat(jwt)) {
+            cacheAuthToken(jwt);
+          }
+        },
       },
     }),
   }
 );
-
-let cachedJwt: string | null = null;
-let cachedJwtExpMs = 0;
-
-function parseJwtExpMs(token: string): number {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return 0;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-    const payload = JSON.parse(atob(padded));
-    return typeof payload.exp === 'number' ? payload.exp * 1000 : 0;
-  } catch {
-    return 0;
-  }
-}
-
-export function clearCachedAuthToken(): void {
-  cachedJwt = null;
-  cachedJwtExpMs = 0;
-}
 
 /**
  * Retrieve a fresh EdDSA JWT from Neon Managed Better Auth for FastAPI Bearer requests.
@@ -51,24 +66,14 @@ export async function getAuthToken(forceRefresh = false): Promise<string | null>
     return cachedJwt;
   }
 
-  try {
-    const tokenRes = await (authClient as any).token?.();
-    const token: string | undefined = tokenRes?.data?.token;
-    if (token && typeof token === 'string') {
-      cachedJwt = token;
-      cachedJwtExpMs = parseJwtExpMs(token);
-      return token;
-    }
-
-    const sessionRes = await authClient.getSession();
-    const fallbackToken: string | undefined = (sessionRes?.data?.session as any)?.token;
-    if (fallbackToken && typeof fallbackToken === 'string' && fallbackToken.split('.').length === 3) {
-      cachedJwt = fallbackToken;
-      cachedJwtExpMs = parseJwtExpMs(fallbackToken);
-      return fallbackToken;
-    }
-  } catch {
+  if (forceRefresh) {
     clearCachedAuthToken();
+  }
+
+  const token = await resolveJwtFromClient(authClient as unknown as MinimalAuthClient, forceRefresh);
+  if (token) {
+    cacheAuthToken(token);
+    return token;
   }
 
   clearCachedAuthToken();

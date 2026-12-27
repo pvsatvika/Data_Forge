@@ -1,5 +1,5 @@
-import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
-import { getAuthToken } from './auth';
+import axios, { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
+import { AuthTokenUnavailableError, getAuthToken } from './auth';
 import {
   HealthStatus,
   Dataset,
@@ -59,17 +59,44 @@ export const apiClient = axios.create({
   },
 });
 
-// Attach Neon Better Auth Bearer JWT on every outgoing API request
+function isPublicEndpoint(url?: string): boolean {
+  if (!url) return false;
+  const path = url.split('?')[0].replace(/\/+$/, '');
+  return path === '/health' || path === '';
+}
+
+function setAuthorizationHeader(config: InternalAxiosRequestConfig, token: string): void {
+  const bearer = `Bearer ${token}`;
+  if (config.headers instanceof AxiosHeaders) {
+    config.headers.set('Authorization', bearer);
+  } else if (config.headers && typeof (config.headers as any).set === 'function') {
+    (config.headers as any).set('Authorization', bearer);
+  } else {
+    config.headers = AxiosHeaders.from({
+      ...(config.headers as Record<string, any>),
+      Authorization: bearer,
+    });
+  }
+}
+
+// Attach Neon Better Auth Bearer JWT on every protected outgoing API request
 apiClient.interceptors.request.use(
   async (config) => {
-    try {
-      const token = await getAuthToken(false);
-      if (token) {
-        config.headers.Authorization = `Bearer ${token}`;
-      }
-    } catch {
-      // Proceed without token; backend fails closed with HTTP 401
+    if (isPublicEndpoint(config.url)) {
+      return config;
     }
+
+    let token = await getAuthToken(false);
+    if (!token) {
+      token = await getAuthToken(true);
+    }
+
+    if (!token) {
+      // Fail closed client-side instead of silently sending an anonymous request
+      return Promise.reject(new AuthTokenUnavailableError());
+    }
+
+    setAuthorizationHeader(config, token);
     return config;
   },
   (error) => Promise.reject(error)
@@ -94,7 +121,7 @@ apiClient.interceptors.response.use(
       config._authRefreshed = true;
       const freshToken = await getAuthToken(true);
       if (freshToken) {
-        config.headers.Authorization = `Bearer ${freshToken}`;
+        setAuthorizationHeader(config, freshToken);
         return apiClient.request(config);
       }
     }

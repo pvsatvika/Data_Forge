@@ -18,7 +18,7 @@ interface AuthContextType {
   user: AuthUser | null;
   session: AuthSession | null;
   loading: boolean;
-  refreshSession: () => Promise<void>;
+  refreshSession: (force?: boolean) => Promise<void>;
   logout: () => Promise<void>;
   formatAuthError: (error: unknown) => string;
 }
@@ -40,7 +40,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [session, setSession] = useState<AuthSession | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 
-  const refreshSession = useCallback(async () => {
+  const refreshSession = useCallback(async (force = false) => {
     if (!isAuthConfigured) {
       setUser(null);
       setSession(null);
@@ -49,7 +49,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const result = await authClient.getSession();
+      const result = force
+        ? await authClient.getSession({
+            fetchOptions: {
+              credentials: 'include',
+              headers: { 'X-Force-Fetch': '1' },
+            },
+          } as any)
+        : await authClient.getSession();
       const data = result?.data;
       if (data?.session && data?.user) {
         setSession(data.session as AuthSession);

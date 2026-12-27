@@ -49,7 +49,9 @@ export const Datasets: React.FC = () => {
     try {
       const data = await apiService.listDatasets();
       setDatasetsList(data);
-    } catch (err) {
+    } catch (err: any) {
+      const msg = err?.response?.data?.detail || err?.message || 'Failed to load datasets.';
+      setError(msg);
       console.error('Failed to list datasets:', err);
     } finally {
       setLoadingList(false);

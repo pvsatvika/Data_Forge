@@ -97,7 +97,7 @@ export const RegisterPage: React.FC = () => {
       }
 
       clearCachedAuthToken();
-      await refreshSession();
+      await refreshSession(true);
       setLoading(false);
       setStep('verified');
     } catch (err: any) {
