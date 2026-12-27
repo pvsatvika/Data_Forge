@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
-import { Upload, FileText, AlertCircle, CheckCircle2, Loader2, ArrowRight, Sparkles, Database, Eye, RefreshCw } from 'lucide-react';
+import { Upload, FileText, AlertCircle, CheckCircle2, Loader2, ArrowRight, Sparkles, Database, Eye, RefreshCw, Trash2 } from 'lucide-react';
 import { apiService } from '../services/api';
 import { Dataset } from '../types';
 import { formatBytes } from '../utils/formatters';
@@ -16,6 +16,33 @@ export const Datasets: React.FC = () => {
 
   const [datasetsList, setDatasetsList] = useState<Dataset[]>([]);
   const [loadingList, setLoadingList] = useState<boolean>(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const handleDeleteDataset = async (ds: Dataset) => {
+    const confirmed = window.confirm(
+      `Permanently delete "${ds.original_filename}" (${ds.id})?\n\n` +
+      'This will irreversibly remove all metadata, cleaning plans, validation reports, version history, and stored files.'
+    );
+    if (!confirmed) return;
+
+    setDeletingId(ds.id);
+    setError(null);
+    setStatusNotice(null);
+    try {
+      const res = await apiService.deleteDataset(ds.id);
+      setStatusNotice(res.message);
+      if (uploadedDataset?.id === ds.id) {
+        setUploadedDataset(null);
+      }
+      await fetchDatasets();
+    } catch (err: any) {
+      const msg = err?.response?.data?.detail || err?.message || 'Failed to delete dataset.';
+      setError(msg);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const fetchDatasets = async () => {
     setLoadingList(true);
@@ -108,6 +135,13 @@ export const Datasets: React.FC = () => {
         <div className="p-4 bg-rose-500/10 dark:bg-rose-950/40 border border-rose-500/30 rounded-xl text-rose-600 dark:text-rose-400 font-mono text-xs flex items-center gap-3">
           <AlertCircle className="w-4 h-4 flex-shrink-0" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {statusNotice && (
+        <div className="p-4 bg-emerald-500/10 dark:bg-emerald-500/20 border border-emerald-500/30 rounded-xl text-emerald-700 dark:text-emerald-400 font-mono text-xs flex items-center gap-3">
+          <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+          <span>{statusNotice}</span>
         </div>
       )}
 
@@ -306,6 +340,16 @@ export const Datasets: React.FC = () => {
                           <Sparkles className="w-3 h-3" />
                           AI Analysis
                         </Link>
+                        <button
+                          type="button"
+                          disabled={deletingId === ds.id}
+                          onClick={() => handleDeleteDataset(ds)}
+                          title="Permanently delete dataset"
+                          className="px-2.5 py-1 bg-white dark:bg-[#19181C] hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 font-mono font-bold border border-rose-200 dark:border-rose-900/60 rounded-lg text-[11px] uppercase inline-flex items-center gap-1 transition-colors disabled:opacity-50"
+                        >
+                          {deletingId === ds.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                          Delete
+                        </button>
                       </div>
                     </td>
                   </tr>

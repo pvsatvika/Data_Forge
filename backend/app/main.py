@@ -1,33 +1,59 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from slowapi.errors import RateLimitExceeded
+from sqlalchemy.exc import OperationalError
+
 from app.config.settings import settings
 from app.api.router import api_router
-from app.db.session import engine, Base
-from app.db.models import DatasetModel  # Ensure models register with Base
+from app.db.session import engine, Base, run_with_db_retry, is_quota_or_payment_error
+from app.db import models  # noqa: F401  Ensure all ORM models register with Base
+from app.security.quota import limiter
 
-from sqlalchemy import inspect, text
 
-# Create database tables if not created
-Base.metadata.create_all(bind=engine)
+def _init_database_tables() -> None:
+    """Ensure schema tables exist with bounded retry for Neon scale-to-zero cold starts."""
+    run_with_db_retry(lambda: Base.metadata.create_all(bind=engine))
 
-# Migration helper: ensure owner_id column exists on datasets table for legacy databases
-try:
-    inspector = inspect(engine)
-    if "datasets" in inspector.get_table_names():
-        cols = [c["name"] for c in inspector.get_columns("datasets")]
-        if "owner_id" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE datasets ADD COLUMN owner_id VARCHAR(255)"))
-except Exception:
-    pass
+
+_init_database_tables()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="AI-powered agentic enterprise data profiling, cleaning, validation, information-loss estimation, and rollback platform.",
+    description=(
+        "AI-powered deterministic data profiling, cleaning, validation, "
+        "information-loss estimation, and rollback platform."
+    ),
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
 )
+
+# Attach in-memory burst rate limiter state
+app.state.limiter = limiter
+
+
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
+    return JSONResponse(
+        status_code=429,
+        content={"detail": "Too many requests. Please wait briefly and try again."},
+        headers={"Retry-After": "60"},
+    )
+
+
+@app.exception_handler(OperationalError)
+async def db_operational_error_handler(request: Request, exc: OperationalError):
+    if is_quota_or_payment_error(exc):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database quota temporarily reached. Please try again later."},
+        )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database is waking up or temporarily unavailable. Please retry shortly."},
+    )
+
 
 # CORS middleware configuration
 app.add_middleware(
@@ -42,14 +68,16 @@ app.add_middleware(
 # Mount API router under /api/v1 prefix
 app.include_router(api_router, prefix="/api/v1")
 
+
 @app.get("/")
 async def root():
     return {
         "project": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "docs": "/docs",
-        "health": "/api/v1/health"
+        "health": "/api/v1/health",
     }
+
 
 if __name__ == "__main__":
     import uvicorn

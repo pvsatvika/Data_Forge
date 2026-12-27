@@ -1,25 +1,28 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { supabase } from '../services/supabase';
+import { authClient, clearCachedAuthToken, isAuthConfigured } from '../services/auth';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
-import { Lock, Mail, Loader2, AlertCircle, Terminal, KeyRound, Sun, Moon } from 'lucide-react';
+import { Lock, Mail, Loader2, AlertCircle, CheckCircle2, Terminal, KeyRound, Sun, Moon } from 'lucide-react';
 
 export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { formatAuthError, user } = useAuth();
+  const { formatAuthError, refreshSession, user } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
+  const [resetMode, setResetMode] = useState<'none' | 'request' | 'confirm'>('none');
+  const [otp, setOtp] = useState<string>('');
+  const [newPassword, setNewPassword] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const targetPath = (location.state as any)?.from?.pathname;
   const from = (targetPath && targetPath !== '/') ? targetPath : '/dashboard';
 
-  // If already logged in, redirect
   React.useEffect(() => {
     if (user) {
       navigate(from, { replace: true });
@@ -28,6 +31,10 @@ export const LoginPage: React.FC = () => {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthConfigured) {
+      setError('Authentication service is not configured. Please set VITE_NEON_AUTH_URL.');
+      return;
+    }
     if (!email.trim() || !password) {
       setError('Please enter both email address and password.');
       return;
@@ -35,9 +42,10 @@ export const LoginPage: React.FC = () => {
 
     setLoading(true);
     setError(null);
+    setNotice(null);
 
     try {
-      const { data, error: authError } = await supabase.auth.signInWithPassword({
+      const { error: authError } = await authClient.signIn.email({
         email: email.trim(),
         password,
       });
@@ -48,11 +56,72 @@ export const LoginPage: React.FC = () => {
         return;
       }
 
-      if (data.session) {
-        navigate(from, { replace: true });
+      clearCachedAuthToken();
+      await refreshSession();
+      navigate(from, { replace: true });
+    } catch (err: any) {
+      setError(formatAuthError(err));
+      setLoading(false);
+    }
+  };
+
+  const handleRequestResetOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) {
+      setError('Please enter your account email address.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const { error: authError } = await (authClient as any).emailOtp.sendVerificationOtp({
+        email: email.trim(),
+        type: 'forget-password',
+      });
+      if (authError) {
+        setError(formatAuthError(authError));
+      } else {
+        setResetMode('confirm');
+        setNotice('If an account exists for that email, a 6-digit password reset code has been sent.');
       }
     } catch (err: any) {
       setError(formatAuthError(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!otp.trim() || newPassword.length < 8) {
+      setError('Enter the 6-digit code and a new password of at least 8 characters.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const { error: authError } = await (authClient as any).emailOtp.resetPassword({
+        email: email.trim(),
+        otp: otp.trim(),
+        password: newPassword,
+      });
+      if (authError) {
+        setError(formatAuthError(authError));
+      } else {
+        setResetMode('none');
+        setOtp('');
+        setNewPassword('');
+        setNotice('Password updated. You can now sign in with your new password.');
+      }
+    } catch (err: any) {
+      setError(formatAuthError(err));
+    } finally {
       setLoading(false);
     }
   };
@@ -82,12 +151,22 @@ export const LoginPage: React.FC = () => {
             SYSTEM ACCESS CONTROL
           </div>
           <h2 className="font-grotesk font-bold text-xl text-[#2B2827] dark:text-[#F0EDEA] tracking-tight uppercase">
-            Data Forge Login
+            {resetMode === 'none' ? 'Data Forge Login' : 'Reset Operator Password'}
           </h2>
           <p className="text-xs text-[#6E6966] dark:text-[#9E9793] font-sans">
-            Authenticate to access deterministic data cleaning, Groq AI profiling, and version control.
+            {resetMode === 'none'
+              ? 'Authenticate to access deterministic data cleaning, Groq AI profiling, and version control.'
+              : 'Request and verify a one-time reset code sent to your registered email.'}
           </p>
         </div>
+
+        {/* Success Notice */}
+        {notice && (
+          <div className="p-3 bg-emerald-500/10 dark:bg-emerald-500/20 border border-emerald-500/30 rounded-lg text-emerald-700 dark:text-emerald-400 text-xs flex items-start gap-2 font-sans">
+            <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5" />
+            <span>{notice}</span>
+          </div>
+        )}
 
         {/* Error Alert */}
         {error && (
@@ -100,60 +179,153 @@ export const LoginPage: React.FC = () => {
           </div>
         )}
 
-        {/* Login Form */}
-        <form onSubmit={handleLogin} className="space-y-4">
-          <div>
-            <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
-              Email Address
-            </label>
-            <div className="relative">
-              <input
-                type="email"
-                required
-                placeholder="operator@dataforge.io"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
-              />
-              <Mail className="w-4 h-4 text-[#6E6966] dark:text-[#9E9793] absolute left-3 top-3" />
+        {resetMode === 'request' && (
+          <form onSubmit={handleRequestResetOtp} className="space-y-4">
+            <div>
+              <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
+                Email Address
+              </label>
+              <div className="relative">
+                <input
+                  type="email"
+                  required
+                  placeholder="operator@dataforge.io"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
+                />
+                <Mail className="w-4 h-4 text-[#6E6966] dark:text-[#9E9793] absolute left-3 top-3" />
+              </div>
             </div>
-          </div>
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] disabled:opacity-50"
+            >
+              {loading ? <Loader2 className="w-4 h-4 animate-spin text-white" /> : null}
+              [ SEND RESET CODE ]
+            </button>
+            <button
+              type="button"
+              onClick={() => { setResetMode('none'); setError(null); setNotice(null); }}
+              className="w-full text-center font-mono text-xs text-[#6E6966] dark:text-[#9E9793] underline"
+            >
+              Back to Sign In
+            </button>
+          </form>
+        )}
 
-          <div>
-            <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
-              Password
-            </label>
-            <div className="relative">
+        {resetMode === 'confirm' && (
+          <form onSubmit={handleConfirmReset} className="space-y-4">
+            <div>
+              <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
+                6-Digit Reset Code
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                required
+                placeholder="123456"
+                value={otp}
+                onChange={(e) => setOtp(e.target.value)}
+                className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
+              />
+            </div>
+            <div>
+              <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
+                New Password
+              </label>
               <input
                 type="password"
                 required
-                placeholder="••••••••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
+                placeholder="Minimum 8 characters"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
               />
-              <Lock className="w-4 h-4 text-[#6E6966] dark:text-[#9E9793] absolute left-3 top-3" />
             </div>
-          </div>
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] disabled:opacity-50"
+            >
+              {loading ? <Loader2 className="w-4 h-4 animate-spin text-white" /> : null}
+              [ UPDATE PASSWORD ]
+            </button>
+            <button
+              type="button"
+              onClick={() => { setResetMode('none'); setError(null); setNotice(null); }}
+              className="w-full text-center font-mono text-xs text-[#6E6966] dark:text-[#9E9793] underline"
+            >
+              Back to Sign In
+            </button>
+          </form>
+        )}
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] disabled:opacity-50"
-          >
-            {loading ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-white" />
-                VERIFYING CREDENTIALS...
-              </>
-            ) : (
-              <>
-                <KeyRound className="w-4 h-4 text-white" />
-                [ SIGN IN TO SYSTEM ]
-              </>
-            )}
-          </button>
-        </form>
+        {resetMode === 'none' && (
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
+                Email Address
+              </label>
+              <div className="relative">
+                <input
+                  type="email"
+                  required
+                  placeholder="operator@dataforge.io"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
+                />
+                <Mail className="w-4 h-4 text-[#6E6966] dark:text-[#9E9793] absolute left-3 top-3" />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between items-center mb-1">
+                <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase">
+                  Password
+                </label>
+                <button
+                  type="button"
+                  onClick={() => { setResetMode('request'); setError(null); setNotice(null); }}
+                  className="font-mono text-[10px] text-[#7E454B] dark:text-[#9E5A61] hover:underline uppercase"
+                >
+                  Forgot Password?
+                </button>
+              </div>
+              <div className="relative">
+                <input
+                  type="password"
+                  required
+                  placeholder="••••••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
+                />
+                <Lock className="w-4 h-4 text-[#6E6966] dark:text-[#9E9793] absolute left-3 top-3" />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] disabled:opacity-50"
+            >
+              {loading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin text-white" />
+                  VERIFYING CREDENTIALS...
+                </>
+              ) : (
+                <>
+                  <KeyRound className="w-4 h-4 text-white" />
+                  [ SIGN IN TO SYSTEM ]
+                </>
+              )}
+            </button>
+          </form>
+        )}
 
         {/* Footer Navigation */}
         <div className="pt-4 border-t border-[#E5E0D8] dark:border-[#29262C] text-center font-mono text-xs text-[#6E6966] dark:text-[#9E9793]">

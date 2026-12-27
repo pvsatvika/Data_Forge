@@ -26,10 +26,9 @@ export const ProfilePage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (datasetIdFromUrl && datasetIdFromUrl !== activeDatasetId) {
-      setActiveDatasetId(datasetIdFromUrl);
-      setInputDatasetId(datasetIdFromUrl);
-    }
+    if (!datasetIdFromUrl) return;
+    setActiveDatasetId((prev) => (prev === datasetIdFromUrl ? prev : datasetIdFromUrl));
+    setInputDatasetId((prev) => (prev === datasetIdFromUrl ? prev : datasetIdFromUrl));
   }, [datasetIdFromUrl]);
 
   useEffect(() => {

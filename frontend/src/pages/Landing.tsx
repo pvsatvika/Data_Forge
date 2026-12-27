@@ -145,11 +145,10 @@ export const LandingPage: React.FC = () => {
 
   // Update line endpoints while mouse position or hover state shifts cards
   useEffect(() => {
-    let animId: number;
     const loop = () => {
       updateLines();
     };
-    animId = requestAnimationFrame(loop);
+    const animId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(animId);
   }, [mousePos, hoveredCard, progress]);
 

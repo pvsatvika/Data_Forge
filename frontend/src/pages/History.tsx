@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { WorkflowStepper } from '../components/WorkflowStepper';
 import {
@@ -32,6 +32,18 @@ export const HistoryPage: React.FC = () => {
   const [downloadingVersion, setDownloadingVersion] = useState<number | 'active' | null>(null);
 
   const handleDownload = async (datasetId: string, versionNumber?: number) => {
+    const isOriginalDownload = versionNumber === 0 || (versionNumber === undefined && history?.current_version === 0);
+    if (isOriginalDownload) {
+      const confirmed = window.confirm(
+        'Security Warning: Version 0 is your unmodified original upload (preserved byte-for-byte for SHA-256 integrity). ' +
+        'If it originated from an untrusted source, spreadsheet apps like Excel may evaluate formula cells (=, +, -, @). ' +
+        'Continue downloading the original file?'
+      );
+      if (!confirmed) {
+        return;
+      }
+    }
+
     const versionKey = versionNumber !== undefined ? versionNumber : 'active';
     setDownloadingVersion(versionKey);
     setError(null);
@@ -54,7 +66,7 @@ export const HistoryPage: React.FC = () => {
     }
   };
 
-  const fetchHistory = () => {
+  const fetchHistory = useCallback(() => {
     if (!activeDatasetId) return;
 
     setLoading(true);
@@ -71,11 +83,11 @@ export const HistoryPage: React.FC = () => {
         setError(msg);
         setLoading(false);
       });
-  };
+  }, [activeDatasetId]);
 
   useEffect(() => {
     fetchHistory();
-  }, [activeDatasetId]);
+  }, [fetchHistory]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();

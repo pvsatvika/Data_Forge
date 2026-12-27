@@ -2,6 +2,7 @@
 Immutable dataset storage and version state tracker package.
 """
 from app.versioning.manager import (
+    DatasetDeletingError,
     ensure_version_zero,
     commit_new_version,
     perform_rollback,
@@ -9,6 +10,7 @@ from app.versioning.manager import (
 )
 
 __all__ = [
+    "DatasetDeletingError",
     "ensure_version_zero",
     "commit_new_version",
     "perform_rollback",

@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 class HealthResponse(BaseModel):
     status: str = "ok"
@@ -23,8 +23,7 @@ class DatasetMetadata(BaseModel):
     column_count: Optional[int] = None
     current_version: int = 0
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class SemanticHints(BaseModel):
     likely_identifier: bool = False
@@ -218,4 +217,11 @@ class ClearHistoryResponse(BaseModel):
     message: str
     cleared_records: int
     cleared_at: datetime = Field(default_factory=datetime.utcnow)
+
+class DeleteDatasetResponse(BaseModel):
+    dataset_id: str
+    message: str
+    deleted_records: int
+    storage_deleted: bool
+    deleted_at: datetime = Field(default_factory=datetime.utcnow)
 

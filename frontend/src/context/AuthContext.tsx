@@ -1,78 +1,128 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { User, Session, AuthError } from '@supabase/supabase-js';
-import { supabase } from '../services/supabase';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { authClient, clearCachedAuthToken, isAuthConfigured } from '../services/auth';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name?: string | null;
+  emailVerified?: boolean;
+}
+
+export interface AuthSession {
+  id?: string;
+  userId?: string;
+  expiresAt?: string | Date;
+}
 
 interface AuthContextType {
-  user: User | null;
-  session: Session | null;
+  user: AuthUser | null;
+  session: AuthSession | null;
   loading: boolean;
+  refreshSession: () => Promise<void>;
   logout: () => Promise<void>;
-  formatAuthError: (error: AuthError | Error | null) => string;
+  formatAuthError: (error: unknown) => string;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function mapUser(raw: any): AuthUser | null {
+  if (!raw || !raw.id) return null;
+  return {
+    id: String(raw.id),
+    email: String(raw.email || ''),
+    name: raw.name ?? null,
+    emailVerified: Boolean(raw.emailVerified),
+  };
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(null);
-  const [session, setSession] = useState<Session | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [session, setSession] = useState<AuthSession | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 
-  useEffect(() => {
-    // 1. Fetch initial active session from Supabase
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setUser(session?.user ?? null);
+  const refreshSession = useCallback(async () => {
+    if (!isAuthConfigured) {
+      setUser(null);
+      setSession(null);
       setLoading(false);
-    }).catch(() => {
-      setLoading(false);
-    });
+      return;
+    }
 
-    // 2. Listen for authentication state changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      setUser(session?.user ?? null);
+    try {
+      const result = await authClient.getSession();
+      const data = result?.data;
+      if (data?.session && data?.user) {
+        setSession(data.session as AuthSession);
+        setUser(mapUser(data.user));
+      } else {
+        clearCachedAuthToken();
+        setSession(null);
+        setUser(null);
+      }
+    } catch {
+      clearCachedAuthToken();
+      setSession(null);
+      setUser(null);
+    } finally {
       setLoading(false);
-    });
-
-    return () => {
-      subscription.unsubscribe();
-    };
+    }
   }, []);
 
-  const logout = async () => {
-    await supabase.auth.signOut();
-    setUser(null);
-    setSession(null);
-  };
+  useEffect(() => {
+    void refreshSession();
+  }, [refreshSession]);
 
-  const formatAuthError = (error: AuthError | Error | null): string => {
+  const logout = useCallback(async () => {
+    try {
+      if (isAuthConfigured) {
+        await authClient.signOut();
+      }
+    } finally {
+      clearCachedAuthToken();
+      setUser(null);
+      setSession(null);
+    }
+  }, []);
+
+  const formatAuthError = useCallback((error: unknown): string => {
     if (!error) return '';
-    const message = error.message.toLowerCase();
+    const errObj = error as { message?: string; code?: string; statusText?: string };
+    const rawMsg = errObj.message || errObj.statusText || String(error);
+    const message = rawMsg.toLowerCase();
 
-    if (message.includes('invalid login credentials')) {
+    if (!isAuthConfigured) {
+      return 'Authentication service is not configured. Please set VITE_NEON_AUTH_URL.';
+    }
+    if (message.includes('invalid email or password') || message.includes('invalid credentials') || message.includes('invalid_email_or_password')) {
       return 'Invalid email or password. Please verify your credentials and try again.';
     }
-    if (message.includes('email not confirmed')) {
-      return 'Your email address has not been confirmed yet. Please check your inbox for the confirmation link.';
+    if (message.includes('email not verified') || message.includes('email_not_verified')) {
+      return 'Your email address has not been verified yet. Please enter the verification code sent to your inbox.';
     }
-    if (message.includes('user already registered') || message.includes('already exists')) {
-      return 'An account with this email address already exists. Try logging in instead.';
+    if (message.includes('user already exists') || message.includes('already registered')) {
+      return 'An account with this email address already exists. Try signing in instead.';
     }
-    if (message.includes('password should be at least')) {
-      return 'Password must be at least 6 characters long.';
+    if (message.includes('invalid otp') || message.includes('invalid_otp')) {
+      return 'Invalid verification code. Please check the 6-digit code and try again.';
     }
-    if (message.includes('failed to fetch')) {
-      return 'Unable to connect to Supabase authentication service. Please ensure VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY are configured in frontend/.env.';
+    if (message.includes('otp expired') || message.includes('otp_expired')) {
+      return 'Verification code has expired. Please request a new code.';
     }
-    if (message.includes('rate limit')) {
+    if (message.includes('password') && (message.includes('short') || message.includes('length'))) {
+      return 'Password must meet the minimum length requirement (at least 8 characters recommended).';
+    }
+    if (message.includes('too many') || message.includes('rate limit')) {
       return 'Too many authentication attempts. Please wait a moment and try again.';
     }
+    if (message.includes('failed to fetch') || message.includes('networkerror')) {
+      return 'Unable to reach Neon Auth service. Please check your connection and try again.';
+    }
 
-    return error.message || 'An unexpected error occurred during authentication. Please try again.';
-  };
+    return rawMsg || 'An unexpected error occurred during authentication. Please try again.';
+  }, []);
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, logout, formatAuthError }}>
+    <AuthContext.Provider value={{ user, session, loading, refreshSession, logout, formatAuthError }}>
       {children}
     </AuthContext.Provider>
   );

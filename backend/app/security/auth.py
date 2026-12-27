@@ -1,7 +1,7 @@
 from dataclasses import dataclass
-from typing import Optional, Dict
+from typing import Dict, Optional
 from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from jwt import PyJWKClient
 
@@ -9,159 +9,122 @@ from app.config.settings import settings
 
 security = HTTPBearer(auto_error=False)
 
+ALLOWED_ALGORITHMS = ["EdDSA"]
+
+
 @dataclass
 class AuthenticatedUser:
     id: str
     email: Optional[str] = None
+    name: Optional[str] = None
+
 
 _jwks_clients: Dict[str, PyJWKClient] = {}
 
-def get_jwks_client(supabase_url: str) -> PyJWKClient:
-    url = supabase_url.rstrip("/")
-    jwks_url = f"{url}/auth/v1/.well-known/jwks.json"
-    if jwks_url not in _jwks_clients:
-        _jwks_clients[jwks_url] = PyJWKClient(jwks_url)
-    return _jwks_clients[jwks_url]
+
+def get_jwks_client(jwks_url: str) -> PyJWKClient:
+    """Return a cached PyJWKClient for the configured Neon Auth JWKS URL."""
+    cleaned = jwks_url.strip()
+    if cleaned not in _jwks_clients:
+        _jwks_clients[cleaned] = PyJWKClient(cleaned, cache_keys=True, lifespan=300)
+    return _jwks_clients[cleaned]
+
+
+def clear_jwks_client_cache() -> None:
+    """Clear cached JWKS clients (useful in tests or config reload)."""
+    _jwks_clients.clear()
+
+
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
 
 async def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
 ) -> AuthenticatedUser:
     """
-    FastAPI dependency that extracts and verifies Supabase JWT bearer access tokens.
-    Obtains the authenticated user's Supabase user ID ('sub' claim).
-    Rejects unauthenticated requests with HTTP 401 Unauthorized.
-    Supports asymmetric JWKS verification (ES256, RS256) and symmetric HMAC secret verification (HS256).
-    Never accepts unverified tokens.
+    FastAPI dependency enforcing strict Neon Managed Better Auth JWT verification.
+
+    Fail-closed guarantees:
+    - Rejects missing/malformed Bearer credentials with HTTP 401.
+    - Rejects requests with HTTP 401 if NEON_JWKS_URL, NEON_AUTH_ISSUER, or
+      NEON_AUTH_AUDIENCE is unconfigured.
+    - Verifies EdDSA signature against the configured JWKS endpoint.
+    - Strictly validates exp, iss, aud, and non-empty sub claims.
+    - Never logs tokens, secrets, or internal configuration values.
     """
-    if not credentials or not credentials.credentials or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication credentials required. Please provide a valid Supabase Bearer token.",
-            headers={"WWW-Authenticate": "Bearer"}
+    if (
+        not credentials
+        or not credentials.credentials
+        or credentials.scheme.lower() != "bearer"
+    ):
+        raise _unauthorized("Authentication credentials required.")
+
+    jwks_url = (settings.NEON_JWKS_URL or "").strip()
+    expected_issuer = (settings.NEON_AUTH_ISSUER or "").strip()
+    expected_audience = (settings.NEON_AUTH_AUDIENCE or "").strip()
+
+    if not jwks_url or not expected_issuer or not expected_audience:
+        raise _unauthorized(
+            "Authentication service is not fully configured on the server."
         )
 
-    token = credentials.credentials
+    token = credentials.credentials.strip()
+    if not token:
+        raise _unauthorized("Authentication credentials required.")
 
     try:
         header = jwt.get_unverified_header(token)
-    except jwt.PyJWTError as e:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authorization token header: {str(e)}",
-            headers={"WWW-Authenticate": "Bearer"}
-        )
+    except jwt.PyJWTError:
+        raise _unauthorized("Invalid authorization token header.")
 
     alg = header.get("alg")
-    kid = header.get("kid")
+    if alg not in ALLOWED_ALGORITHMS:
+        raise _unauthorized("Unsupported authorization token algorithm.")
 
-    # Determine verification strategy based on algorithm and kid
-    if alg in ["ES256", "RS256"] or (kid is not None and alg != "HS256"):
-        if not settings.SUPABASE_URL:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication failed: SUPABASE_URL is unconfigured for JWKS token verification.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        try:
-            jwks_client = get_jwks_client(settings.SUPABASE_URL)
-            signing_key = jwks_client.get_signing_key_from_jwt(token)
-            expected_issuer = f"{settings.SUPABASE_URL.rstrip('/')}/auth/v1"
-            
-            payload = jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=["ES256", "RS256"],
-                audience=settings.SUPABASE_AUDIENCE or "authenticated",
-                issuer=expected_issuer,
-                options={
-                    "verify_aud": True,
-                    "verify_iss": True,
-                    "verify_signature": True
-                }
-            )
-        except jwt.ExpiredSignatureError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Access token has expired. Please sign in again.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        except jwt.InvalidAudienceError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authorization token: invalid audience.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        except jwt.InvalidIssuerError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authorization token: invalid issuer.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        except jwt.PyJWTError as e:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid authorization token: {str(e)}",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"JWKS verification failed: {str(e)}",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
+    if not header.get("kid"):
+        raise _unauthorized("Authorization token missing key identifier.")
 
-    elif alg == "HS256":
-        if not settings.SUPABASE_JWT_SECRET:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication failed: server JWT verification secret is unconfigured.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        try:
-            payload = jwt.decode(
-                token,
-                settings.SUPABASE_JWT_SECRET,
-                algorithms=["HS256"],
-                audience=settings.SUPABASE_AUDIENCE or None,
-                options={
-                    "verify_aud": bool(settings.SUPABASE_AUDIENCE),
-                    "verify_signature": True
-                }
-            )
-        except jwt.ExpiredSignatureError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Access token has expired. Please sign in again.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        except jwt.InvalidAudienceError:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authorization token: invalid audience.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-        except jwt.PyJWTError as e:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid authorization token: {str(e)}",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Authentication failed: unsupported token algorithm '{alg}'.",
-            headers={"WWW-Authenticate": "Bearer"}
+    try:
+        jwks_client = get_jwks_client(jwks_url)
+        signing_key = jwks_client.get_signing_key_from_jwt(token)
+        payload = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=ALLOWED_ALGORITHMS,
+            audience=expected_audience,
+            issuer=expected_issuer,
+            options={
+                "require": ["exp", "sub", "iss", "aud"],
+                "verify_signature": True,
+                "verify_exp": True,
+                "verify_iss": True,
+                "verify_aud": True,
+            },
         )
+    except jwt.ExpiredSignatureError:
+        raise _unauthorized("Access token has expired. Please sign in again.")
+    except jwt.InvalidAudienceError:
+        raise _unauthorized("Invalid authorization token: invalid audience.")
+    except jwt.InvalidIssuerError:
+        raise _unauthorized("Invalid authorization token: invalid issuer.")
+    except jwt.MissingRequiredClaimError:
+        raise _unauthorized("Invalid authorization token: missing required claim.")
+    except jwt.PyJWTError:
+        raise _unauthorized("Invalid authorization token.")
+    except Exception:
+        raise _unauthorized("Unable to verify authorization token.")
 
     user_id = payload.get("sub")
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token payload missing required user identifier ('sub').",
-            headers={"WWW-Authenticate": "Bearer"}
-        )
+    if not user_id or not str(user_id).strip():
+        raise _unauthorized("Invalid authorization token: missing subject claim.")
 
     return AuthenticatedUser(
-        id=str(user_id),
-        email=payload.get("email")
+        id=str(user_id).strip(),
+        email=payload.get("email"),
+        name=payload.get("name"),
     )

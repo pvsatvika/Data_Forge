@@ -1,12 +1,13 @@
 from datetime import datetime
-from sqlalchemy import Column, String, Integer, Float, DateTime, Text
+from sqlalchemy import Column, String, Integer, Float, DateTime, Text, UniqueConstraint
 from app.db.session import Base
+
 
 class DatasetModel(Base):
     __tablename__ = "datasets"
 
     id = Column(String(64), primary_key=True, index=True)
-    owner_id = Column(String(255), nullable=True, index=True)
+    owner_id = Column(String(255), nullable=False, index=True)
     original_filename = Column(String(255), nullable=False)
     file_type = Column(String(10), nullable=False)
     file_size = Column(Integer, nullable=False)
@@ -22,6 +23,7 @@ class DatasetModel(Base):
     current_version = Column(Integer, default=0, nullable=False)
     profile_json = Column(Text, nullable=True)
 
+
 class AnalysisModel(Base):
     __tablename__ = "analyses"
 
@@ -30,6 +32,7 @@ class AnalysisModel(Base):
     model_used = Column(String(100), nullable=False)
     analyzed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     result_json = Column(Text, nullable=False)
+
 
 class PlanModel(Base):
     __tablename__ = "plans"
@@ -49,6 +52,7 @@ class PlanModel(Base):
     plan_json = Column(Text, nullable=False)
     preview_json = Column(Text, nullable=True)
 
+
 class VersionModel(Base):
     __tablename__ = "versions"
 
@@ -64,6 +68,7 @@ class VersionModel(Base):
     pipeline_id = Column(String(64), nullable=True)
     status = Column(String(50), default="active", nullable=False)
 
+
 class ChangeLogModel(Base):
     __tablename__ = "change_logs"
 
@@ -78,6 +83,7 @@ class ChangeLogModel(Base):
     operation = Column(String(100), nullable=False)
     timestamp = Column(DateTime, default=datetime.utcnow, nullable=False)
 
+
 class ValidationModel(Base):
     __tablename__ = "validations"
 
@@ -85,9 +91,10 @@ class ValidationModel(Base):
     dataset_id = Column(String(64), index=True, nullable=False)
     version_id = Column(String(64), index=True, nullable=True)
     plan_id = Column(String(64), index=True, nullable=False)
-    overall_status = Column(String(20), nullable=False) # PASS, WARN, FAIL
+    overall_status = Column(String(20), nullable=False)  # PASS, WARN, FAIL
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     result_json = Column(Text, nullable=False)
+
 
 class RollbackEventModel(Base):
     __tablename__ = "rollback_events"
@@ -98,3 +105,19 @@ class RollbackEventModel(Base):
     to_version = Column(Integer, nullable=False)
     timestamp = Column(DateTime, default=datetime.utcnow, nullable=False)
     reason = Column(Text, nullable=True)
+
+
+class QuotaUsageModel(Base):
+    """Durable daily quota counters stored in Postgres/SQLite (survives restarts & spin-downs)."""
+    __tablename__ = "quota_usage"
+    __table_args__ = (
+        UniqueConstraint("bucket_date", "resource", "scope_type", "scope_key", name="uq_quota_usage_bucket"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    bucket_date = Column(String(10), index=True, nullable=False)  # YYYY-MM-DD (UTC)
+    resource = Column(String(32), index=True, nullable=False)     # groq_analyze | upload | download
+    scope_type = Column(String(16), nullable=False)               # user | ip | global
+    scope_key = Column(String(255), nullable=False)               # user_id, ip hash, or "all"
+    count = Column(Integer, default=0, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

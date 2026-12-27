@@ -20,7 +20,7 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
             <h3 className="font-grotesk font-bold text-sm tracking-wider uppercase text-[#181816]">
               AUTHENTICATING SESSION
             </h3>
-            <p className="text-xs text-[#5A5A55] mt-1 font-sans">Verifying security credentials with Supabase...</p>
+            <p className="text-xs text-[#5A5A55] mt-1 font-sans">Verifying security credentials with Neon Auth...</p>
           </div>
         </div>
       </div>

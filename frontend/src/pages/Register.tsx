@@ -1,23 +1,25 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { supabase } from '../services/supabase';
+import { authClient, clearCachedAuthToken, isAuthConfigured } from '../services/auth';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
-import { Lock, Mail, Loader2, AlertCircle, CheckCircle2, Terminal, UserPlus, Sun, Moon } from 'lucide-react';
+import { Lock, Mail, Loader2, AlertCircle, CheckCircle2, Terminal, UserPlus, Sun, Moon, ShieldCheck } from 'lucide-react';
 
 export const RegisterPage: React.FC = () => {
   const navigate = useNavigate();
-  const { formatAuthError, user } = useAuth();
+  const { formatAuthError, refreshSession, user } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
+  const [otpCode, setOtpCode] = useState<string>('');
+  const [step, setStep] = useState<'form' | 'verify_otp' | 'verified'>('form');
   const [loading, setLoading] = useState<boolean>(false);
+  const [resending, setResending] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [registeredSuccess, setRegisteredSuccess] = useState<boolean>(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  // If already logged in, redirect
   React.useEffect(() => {
     if (user) {
       navigate('/dashboard', { replace: true });
@@ -27,31 +29,33 @@ export const RegisterPage: React.FC = () => {
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (!isAuthConfigured) {
+      setError('Authentication service is not configured. Please set VITE_NEON_AUTH_URL.');
+      return;
+    }
     if (!email.trim() || !password || !confirmPassword) {
       setError('Please fill in all required registration fields.');
       return;
     }
-
     if (password !== confirmPassword) {
       setError('Passwords do not match. Please verify your password entry.');
       return;
     }
-
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters long.');
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters long.');
       return;
     }
 
     setLoading(true);
     setError(null);
+    setNotice(null);
 
     try {
-      const { error: authError } = await supabase.auth.signUp({
-        email: email.trim(),
+      const normalizedEmail = email.trim();
+      const { error: authError } = await authClient.signUp.email({
+        email: normalizedEmail,
         password,
-        options: {
-          emailRedirectTo: `${window.location.origin}/login`,
-        },
+        name: normalizedEmail.split('@')[0],
       });
 
       if (authError) {
@@ -60,12 +64,66 @@ export const RegisterPage: React.FC = () => {
         return;
       }
 
-
       setLoading(false);
-      setRegisteredSuccess(true);
+      setStep('verify_otp');
+      setNotice('A 6-digit verification code has been sent to your email address. Codes expire after 5 minutes.');
     } catch (err: any) {
       setError(formatAuthError(err));
       setLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!otpCode.trim()) {
+      setError('Please enter the 6-digit verification code sent to your email.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const { error: authError } = await (authClient as any).emailOtp.verifyEmail({
+        email: email.trim(),
+        otp: otpCode.trim(),
+      });
+
+      if (authError) {
+        setError(formatAuthError(authError));
+        setLoading(false);
+        return;
+      }
+
+      clearCachedAuthToken();
+      await refreshSession();
+      setLoading(false);
+      setStep('verified');
+    } catch (err: any) {
+      setError(formatAuthError(err));
+      setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    setResending(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const { error: authError } = await (authClient as any).emailOtp.sendVerificationOtp({
+        email: email.trim(),
+        type: 'email-verification',
+      });
+      if (authError) {
+        setError(formatAuthError(authError));
+      } else {
+        setNotice('A new 6-digit verification code has been sent to your inbox.');
+      }
+    } catch (err: any) {
+      setError(formatAuthError(err));
+    } finally {
+      setResending(false);
     }
   };
 
@@ -91,15 +149,25 @@ export const RegisterPage: React.FC = () => {
         <div className="space-y-2 text-center border-b border-[#E5E0D8] dark:border-[#29262C] pb-5">
           <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-[#7E454B] text-white font-mono text-[10px] uppercase font-bold tracking-widest rounded-md">
             <Terminal className="w-3 h-3 text-white" />
-            NEW OPERATOR REGISTRATION
+            {step === 'verify_otp' ? 'EMAIL OTP VERIFICATION' : 'NEW OPERATOR REGISTRATION'}
           </div>
           <h2 className="font-grotesk font-bold text-xl text-[#2B2827] dark:text-[#F0EDEA] tracking-tight uppercase">
-            Create Data Forge Account
+            {step === 'verify_otp' ? 'Verify Your Email' : 'Create Data Forge Account'}
           </h2>
           <p className="text-xs text-[#6E6966] dark:text-[#9E9793] font-sans">
-            Register your operator credentials to manage data pipelines and automated validation suites.
+            {step === 'verify_otp'
+              ? `Enter the 6-digit verification code sent to ${email}.`
+              : 'Register your operator credentials to manage data pipelines and automated validation suites.'}
           </p>
         </div>
+
+        {/* Notice */}
+        {notice && (
+          <div className="p-3 bg-emerald-500/10 dark:bg-emerald-500/20 border border-emerald-500/30 rounded-lg text-emerald-700 dark:text-emerald-400 text-xs flex items-start gap-2 font-sans">
+            <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5" />
+            <span>{notice}</span>
+          </div>
+        )}
 
         {/* Error Alert */}
         {error && (
@@ -112,29 +180,86 @@ export const RegisterPage: React.FC = () => {
           </div>
         )}
 
-        {/* Success Alert */}
-        {registeredSuccess ? (
+        {step === 'verified' && (
           <div className="space-y-4">
             <div className="p-4 bg-emerald-500/10 dark:bg-emerald-500/20 border border-emerald-500/30 rounded-lg text-emerald-700 dark:text-emerald-400 text-xs space-y-2 font-sans">
               <div className="flex items-center gap-2 font-mono font-bold text-xs uppercase text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                REGISTRATION SUBMITTED SUCCESSFULLY
+                EMAIL VERIFIED SUCCESSFULLY
               </div>
               <p className="leading-relaxed">
-                Your account registration request has been processed. Because email confirmation is enabled in Supabase,
-                <strong> please check your email inbox for the confirmation link</strong> to verify your email before signing in.
+                Your account is verified and ready to use.
               </p>
             </div>
-
             <Link
               to="/login"
-              className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] block text-center"
+              className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] text-center"
             >
               [ PROCEED TO LOGIN ]
             </Link>
           </div>
-        ) : (
-          /* Registration Form */
+        )}
+
+        {step === 'verify_otp' && (
+          <form onSubmit={handleVerifyOtp} className="space-y-4">
+            <div>
+              <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
+                6-Digit Verification Code
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  required
+                  placeholder="123456"
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value)}
+                  className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61] tracking-widest"
+                />
+                <ShieldCheck className="w-4 h-4 text-[#6E6966] dark:text-[#9E9793] absolute left-3 top-3" />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-3 bg-[#7E454B] hover:bg-[#6A393E] text-white font-mono text-xs font-bold rounded-lg flex items-center justify-center gap-2 transition-colors border border-[#7E454B] disabled:opacity-50"
+            >
+              {loading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin text-white" />
+                  VERIFYING CODE...
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-4 h-4 text-white" />
+                  [ VERIFY EMAIL ]
+                </>
+              )}
+            </button>
+
+            <div className="flex justify-between items-center font-mono text-[11px]">
+              <button
+                type="button"
+                disabled={resending}
+                onClick={handleResendOtp}
+                className="text-[#7E454B] dark:text-[#9E5A61] underline disabled:opacity-50"
+              >
+                {resending ? 'Sending...' : 'Resend Code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setStep('form'); setError(null); setNotice(null); }}
+                className="text-[#6E6966] dark:text-[#9E9793] underline"
+              >
+                Change Email
+              </button>
+            </div>
+          </form>
+        )}
+
+        {step === 'form' && (
           <form onSubmit={handleRegister} className="space-y-4">
             <div>
               <label className="block font-mono text-[11px] font-bold text-[#2B2827] dark:text-[#F0EDEA] uppercase mb-1">
@@ -161,7 +286,7 @@ export const RegisterPage: React.FC = () => {
                 <input
                   type="password"
                   required
-                  placeholder="Minimum 6 characters"
+                  placeholder="Minimum 8 characters"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full bg-[#F6F4F0] dark:bg-[#121114] border border-[#E5E0D8] dark:border-[#29262C] text-xs font-mono text-[#2B2827] dark:text-[#F0EDEA] px-3 py-2.5 pl-9 rounded-lg focus:outline-none focus:border-[#7E454B] dark:focus:border-[#9E5A61]"
@@ -208,7 +333,7 @@ export const RegisterPage: React.FC = () => {
         )}
 
         {/* Footer Navigation */}
-        {!registeredSuccess && (
+        {step === 'form' && (
           <div className="pt-4 border-t border-[#E5E0D8] dark:border-[#29262C] text-center font-mono text-xs text-[#6E6966] dark:text-[#9E9793]">
             Already registered?{' '}
             <Link

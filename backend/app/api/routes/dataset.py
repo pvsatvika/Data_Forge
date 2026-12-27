@@ -6,7 +6,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File, Query, Response
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 import pandas as pd
@@ -37,12 +37,15 @@ from app.models.schemas import (
     VersionItem,
     RollbackRequest,
     RollbackResponse,
-    ClearHistoryResponse
+    ClearHistoryResponse,
+    DeleteDatasetResponse
 )
 from app.security.auth import get_current_user, AuthenticatedUser
+from app.security.quota import limiter, enforce_daily_quota, get_client_ip
 from app.security.file_validation import (
     sanitize_filename,
     validate_uploaded_file_header,
+    neutralize_csv_dataframe,
     calculate_sha256
 )
 from app.profiling.profiler import load_dataset_dataframe, profile_dataset_dataframe
@@ -51,6 +54,7 @@ from app.planning import CleaningPlanBuilder
 from app.loss_estimation import run_dry_run_simulation
 from app.validation import run_validation_suite
 from app.versioning import (
+    DatasetDeletingError,
     ensure_version_zero,
     commit_new_version,
     perform_rollback,
@@ -59,42 +63,57 @@ from app.versioning import (
 
 router = APIRouter(tags=["Datasets"])
 
-def get_user_dataset_or_404(dataset_id: str, current_user_id: str, db: Session) -> DatasetModel:
+def get_user_dataset_or_404(
+    dataset_id: str,
+    current_user_id: str,
+    db: Session,
+    *,
+    allow_deleting: bool = False,
+) -> DatasetModel:
     """
     Verify dataset existence and authenticated user ownership.
-    Returns 404 if dataset does not exist or belongs to another user (hiding existence).
-    Allows seamless backward-compatible adoption of legacy unowned dev datasets.
+    Returns 404 if dataset does not exist, is unowned, or belongs to another user (hiding existence).
+    Returns 409 Conflict on processing/mutation endpoints when dataset deletion is in progress.
+    Automatic adoption of unowned datasets is strictly disabled in all environments.
     """
     db_dataset = db.query(DatasetModel).filter(DatasetModel.id == dataset_id).first()
-    if not db_dataset:
+    if not db_dataset or not db_dataset.owner_id or db_dataset.owner_id != current_user_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Dataset with ID '{dataset_id}' not found."
         )
 
-    if db_dataset.owner_id is None:
-        # Local development data compatibility: associate legacy dataset to first accessing authenticated user
-        db_dataset.owner_id = current_user_id
-        db.commit()
-    elif db_dataset.owner_id != current_user_id:
+    if not allow_deleting and db_dataset.status == "deleting":
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Dataset with ID '{dataset_id}' not found."
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Dataset deletion is in progress. Processing and mutation operations are blocked; retry deletion to complete cleanup.",
         )
 
     return db_dataset
 
 @router.post("/upload", response_model=DatasetMetadata, status_code=status.HTTP_201_CREATED)
 @router.post("/datasets/upload", response_model=DatasetMetadata, status_code=status.HTTP_201_CREATED)
+@limiter.limit("10/minute")
 async def upload_dataset(
+    request: Request,
     file: UploadFile = File(...),
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Ingest a CSV or XLSX dataset file for the authenticated user.
-    Calculates SHA-256, stores original file immutably in storage_service, and attaches owner_id.
+    Calculates SHA-256, stores original file immutably in private object storage, and attaches owner_id.
     """
+    enforce_daily_quota(
+        db,
+        resource="upload",
+        user_id=current_user.id,
+        client_ip=get_client_ip(request),
+        user_limit=settings.UPLOAD_USER_DAILY_LIMIT,
+        ip_limit=settings.UPLOAD_IP_DAILY_LIMIT,
+        global_limit=settings.UPLOAD_GLOBAL_DAILY_LIMIT,
+    )
+
     if not file.filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -105,14 +124,14 @@ async def upload_dataset(
     
     try:
         content = await file.read()
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to read uploaded file contents: {str(e)}"
+            detail="Failed to read uploaded file contents."
         )
 
     file_size = len(content)
-    file_ext = validate_uploaded_file_header(clean_orig_filename, file_size)
+    file_ext = validate_uploaded_file_header(clean_orig_filename, file_size, content=content)
 
     dataset_id = f"ds_{uuid.uuid4().hex[:12]}"
     object_path = storage_service.get_original_object_path(dataset_id, clean_orig_filename)
@@ -120,10 +139,15 @@ async def upload_dataset(
     content_type = "text/csv" if file_ext.lower() == ".csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     try:
         storage_path = await storage_service.upload_bytes(object_path, content, content_type=content_type)
-    except Exception as e:
+    except StorageServiceError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(e)
+        )
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to persist dataset file on server storage: {str(e)}"
+            detail="Failed to persist dataset file in storage."
         )
 
     sha256_hash = calculate_sha256(content)
@@ -177,7 +201,7 @@ async def get_dataset(
     db: Session = Depends(get_db)
 ):
     """Fetch dataset metadata by unique dataset ID for the authenticated owner."""
-    db_dataset = get_user_dataset_or_404(dataset_id, current_user.id, db)
+    db_dataset = get_user_dataset_or_404(dataset_id, current_user.id, db, allow_deleting=True)
     return DatasetMetadata.model_validate(db_dataset)
 
 @router.get("/profile/{dataset_id}", response_model=DatasetProfile)
@@ -231,7 +255,9 @@ async def get_or_generate_profile(
 
 @router.post("/analyze/{dataset_id}", response_model=SemanticAnalysisResponse)
 @router.post("/datasets/{dataset_id}/analyze", response_model=SemanticAnalysisResponse)
+@limiter.limit("8/minute")
 async def analyze_dataset_with_ai(
+    request: Request,
     dataset_id: str,
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -246,6 +272,16 @@ async def analyze_dataset_with_ai(
             detail="Groq API key is not configured. Please set GROQ_API_KEY environment variable to enable AI semantic analysis."
         )
 
+    enforce_daily_quota(
+        db,
+        resource="groq_analyze",
+        user_id=current_user.id,
+        client_ip=get_client_ip(request),
+        user_limit=settings.GROQ_USER_DAILY_LIMIT,
+        ip_limit=settings.GROQ_IP_DAILY_LIMIT,
+        global_limit=settings.GROQ_GLOBAL_DAILY_LIMIT,
+    )
+
     try:
         file_bytes = await storage_service.download_bytes(db_dataset.storage_path)
     except StorageServiceError:
@@ -257,10 +293,10 @@ async def analyze_dataset_with_ai(
     try:
         df = load_dataset_dataframe(file_bytes, db_dataset.file_type)
         profile = profile_dataset_dataframe(df, dataset_id)
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to extract dataset profile for AI analysis: {str(e)}"
+            detail="Failed to extract dataset profile for AI analysis."
         )
 
 
@@ -268,19 +304,26 @@ async def analyze_dataset_with_ai(
     try:
         analysis_result = await analyzer.analyze_dataset_profile(profile)
     except GroqClientError as e:
+        msg = str(e)
+        if "rate limit" in msg.lower():
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="AI analysis rate limit reached. Please retry shortly.",
+                headers={"Retry-After": "60"},
+            )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Groq AI service error: {str(e)}"
+            detail=f"Groq AI service error: {msg}"
         )
     except ResponseValidationError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"AI output validation failed: {str(e)}"
         )
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal error during AI analysis: {str(e)}"
+            detail="Internal error during AI analysis."
         )
 
     db_analysis = AnalysisModel(
@@ -621,6 +664,11 @@ async def execute_approved_plan(
 
     try:
         ensure_version_zero(db, db_dataset, df_orig)
+    except DatasetDeletingError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -674,6 +722,11 @@ async def execute_approved_plan(
             df_cleaned=df_cleaned,
             plan_id=plan_obj.plan_id,
             cell_diffs=cell_diffs
+        )
+    except DatasetDeletingError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
         )
     except Exception as e:
         raise HTTPException(
@@ -741,6 +794,11 @@ async def get_dataset_version_history(
         file_bytes = await storage_service.download_bytes(db_dataset.storage_path)
         df_orig = load_dataset_dataframe(file_bytes, db_dataset.file_type)
         ensure_version_zero(db, db_dataset, df_orig)
+    except DatasetDeletingError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        )
     except Exception:
         pass
 
@@ -793,6 +851,11 @@ async def rollback_dataset_version_endpoint(
             target_version=request.target_version,
             reason=request.reason
         )
+    except DatasetDeletingError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -809,7 +872,9 @@ async def rollback_dataset_version_endpoint(
 
 @router.get("/download/{dataset_id}")
 @router.get("/datasets/{dataset_id}/download")
+@limiter.limit("30/minute")
 async def download_dataset_version(
+    request: Request,
     dataset_id: str,
     version: Optional[int] = Query(None, description="Target version number (defaults to active version)"),
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -817,6 +882,16 @@ async def download_dataset_version(
 ):
     """Download specified or active dataset version for owned dataset."""
     db_dataset = get_user_dataset_or_404(dataset_id, current_user.id, db)
+
+    enforce_daily_quota(
+        db,
+        resource="download",
+        user_id=current_user.id,
+        client_ip=get_client_ip(request),
+        user_limit=settings.DOWNLOAD_USER_DAILY_LIMIT,
+        ip_limit=settings.DOWNLOAD_IP_DAILY_LIMIT,
+        global_limit=settings.DOWNLOAD_GLOBAL_DAILY_LIMIT,
+    )
 
     target_ver_num = version if version is not None else db_dataset.current_version
 
@@ -826,11 +901,12 @@ async def download_dataset_version(
         except StorageServiceError:
             raise HTTPException(status_code=404, detail="Original dataset file not found.")
 
+        safe_dl_name = sanitize_filename(db_dataset.original_filename).replace('"', "").replace("'", "")
         media_type = "text/csv" if db_dataset.file_type.lower() == ".csv" else "application/octet-stream"
         return Response(
             content=file_bytes,
             media_type=media_type,
-            headers={"Content-Disposition": f'attachment; filename="{db_dataset.original_filename}"'}
+            headers={"Content-Disposition": f'attachment; filename="{safe_dl_name}"'}
         )
     else:
         ver_record = (
@@ -847,8 +923,9 @@ async def download_dataset_version(
             raise HTTPException(status_code=404, detail="Version file missing in storage.")
 
         df_ver = pd.read_parquet(io.BytesIO(parquet_bytes))
+        df_export = neutralize_csv_dataframe(df_ver)
         csv_buffer = io.BytesIO()
-        df_ver.to_csv(csv_buffer, index=False)
+        df_export.to_csv(csv_buffer, index=False)
         out_bytes = csv_buffer.getvalue()
 
         out_name = f"data_forge_{dataset_id}_v{target_ver_num}.csv"
@@ -916,6 +993,90 @@ async def clear_dataset_history(
         dataset_id=dataset_id,
         message=f"History records successfully cleared for dataset '{dataset_id}'.",
         cleared_records=total_cleared
+    )
+
+
+@router.delete("/datasets/{dataset_id}", response_model=DeleteDatasetResponse)
+async def delete_dataset(
+    dataset_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Permanently delete an owned dataset, all associated metadata records
+    (analyses, plans, versions, change logs, validations, rollback events),
+    and all associated storage objects.
+
+    Deletes storage objects BEFORE database metadata so failures remain safely
+    retryable without leaving orphaned cloud storage files.
+    """
+    db_dataset = get_user_dataset_or_404(dataset_id, current_user.id, db, allow_deleting=True)
+
+    # Collect all distinct storage object keys tied to this dataset
+    versions = db.query(VersionModel).filter(VersionModel.dataset_id == dataset_id).all()
+    object_paths = set()
+    if db_dataset.storage_path:
+        object_paths.add(db_dataset.storage_path)
+    for v in versions:
+        if v.file_path:
+            object_paths.add(v.file_path)
+
+    # Mark status="deleting" without holding a DB lock across network S3 calls,
+    # keeping partial failures clearly visible and safely retryable.
+    if db_dataset.status != "deleting":
+        db_dataset.status = "deleting"
+        db.commit()
+
+    # 1. Remove all storage objects/namespace first (idempotent & retryable on failure)
+    storage_ok = await storage_service.delete_dataset_namespace(dataset_id)
+    if not storage_ok:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to delete dataset files from storage. Deletion is marked pending; please retry.",
+        )
+
+    for obj_path in object_paths:
+        # Best-effort explicit deletion for any non-standard object keys
+        if not obj_path.startswith(f"datasets/{dataset_id}/"):
+            ok = await storage_service.delete_object(obj_path)
+            if not ok:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Failed to delete an associated dataset file from storage. Please retry.",
+                )
+
+    # 2. Re-acquire dataset row lock on Postgres and delete all associated metadata atomically
+    try:
+        lock_q = (
+            db.query(DatasetModel)
+            .filter(DatasetModel.id == dataset_id, DatasetModel.owner_id == current_user.id)
+            .populate_existing()
+        )
+        if db.bind is not None and db.bind.dialect.name != "sqlite":
+            lock_q = lock_q.with_for_update()
+        lock_q.first()
+
+        deleted_count = 0
+        deleted_count += db.query(ChangeLogModel).filter(ChangeLogModel.dataset_id == dataset_id).delete(synchronize_session=False)
+        deleted_count += db.query(RollbackEventModel).filter(RollbackEventModel.dataset_id == dataset_id).delete(synchronize_session=False)
+        deleted_count += db.query(ValidationModel).filter(ValidationModel.dataset_id == dataset_id).delete(synchronize_session=False)
+        deleted_count += db.query(VersionModel).filter(VersionModel.dataset_id == dataset_id).delete(synchronize_session=False)
+        deleted_count += db.query(PlanModel).filter(PlanModel.dataset_id == dataset_id).delete(synchronize_session=False)
+        deleted_count += db.query(AnalysisModel).filter(AnalysisModel.dataset_id == dataset_id).delete(synchronize_session=False)
+        deleted_count += db.query(DatasetModel).filter(DatasetModel.id == dataset_id, DatasetModel.owner_id == current_user.id).delete(synchronize_session=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Storage cleanup completed, but removing dataset metadata failed. Please retry deletion.",
+        )
+
+    return DeleteDatasetResponse(
+        dataset_id=dataset_id,
+        message=f"Dataset '{dataset_id}' and all associated records and files have been deleted.",
+        deleted_records=deleted_count,
+        storage_deleted=True,
     )
 
 

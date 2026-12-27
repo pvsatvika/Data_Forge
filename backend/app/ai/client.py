@@ -56,7 +56,7 @@ class GroqClient:
                     raise GroqClientError("Groq API rate limit exceeded. Please retry shortly.")
                 elif response.status_code != 200:
                     raise GroqClientError(
-                        f"Groq API returned HTTP error {response.status_code}: {response.text[:200]}"
+                        f"Groq API returned HTTP error {response.status_code}."
                     )
 
                 data = response.json()

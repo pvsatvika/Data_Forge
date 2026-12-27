@@ -169,13 +169,13 @@ export const Navbar: React.FC<NavbarProps> = ({ health, loading }) => {
                       <div>
                         <span className="text-[#6E6966] dark:text-[#9E9793] text-[10px] block uppercase">Username / Account</span>
                         <span className="text-[#2B2827] dark:text-[#F0EDEA] font-semibold text-xs truncate block" title={user.id}>
-                          {user.user_metadata?.full_name || user.email?.split('@')[0] || user.id}
+                          {user.name || user.email?.split('@')[0] || user.id}
                         </span>
                       </div>
 
                       <div className="flex justify-between items-center pt-1 border-t border-[#E5E0D8] dark:border-[#29262C] text-[10px]">
                         <span className="text-[#6E6966] dark:text-[#9E9793]">AUTH PROVIDER:</span>
-                        <span className="text-[#7E454B] dark:text-[#9E5A61] font-bold">SUPABASE JWT</span>
+                        <span className="text-[#7E454B] dark:text-[#9E5A61] font-bold">NEON AUTH</span>
                       </div>
                     </div>
 

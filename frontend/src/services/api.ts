@@ -1,5 +1,5 @@
-import axios from 'axios';
-import { supabase } from './supabase';
+import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
+import { getAuthToken } from './auth';
 import {
   HealthStatus,
   Dataset,
@@ -14,29 +14,105 @@ import {
   RollbackResponse
 } from '../types';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1').replace(/\/+$/, '');
+
+// Allow extra patience for Render free-tier cold starts (~30-60s)
+const REQUEST_TIMEOUT_MS = 65_000;
+const MAX_IDEMPOTENT_RETRIES = 2;
+
+type RetryableConfig = InternalAxiosRequestConfig & {
+  _retryCount?: number;
+  _authRefreshed?: boolean;
+};
+
+type ColdStartListener = (waking: boolean) => void;
+const coldStartListeners = new Set<ColdStartListener>();
+
+export function subscribeColdStart(listener: ColdStartListener): () => void {
+  coldStartListeners.add(listener);
+  return () => coldStartListeners.delete(listener);
+}
+
+function notifyColdStart(waking: boolean): void {
+  coldStartListeners.forEach((fn) => fn(waking));
+}
+
+function isIdempotentMethod(method?: string): boolean {
+  const normalized = (method || 'get').toUpperCase();
+  return normalized === 'GET' || normalized === 'HEAD';
+}
+
+function isTransientError(error: AxiosError): boolean {
+  if (!error.response) {
+    // Network drop, timeout, or Render cold-start connection reset
+    return true;
+  }
+  const status = error.response.status;
+  return status === 502 || status === 503 || status === 504;
+}
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
+  timeout: REQUEST_TIMEOUT_MS,
   headers: {
     'Content-Type': 'application/json',
   },
 });
 
-// Intercept requests to dynamically attach Supabase Bearer token from existing session
-apiClient.interceptors.request.use(async (config) => {
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (session?.access_token) {
-      config.headers.Authorization = `Bearer ${session.access_token}`;
+// Attach Neon Better Auth Bearer JWT on every outgoing API request
+apiClient.interceptors.request.use(
+  async (config) => {
+    try {
+      const token = await getAuthToken(false);
+      if (token) {
+        config.headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Proceed without token; backend fails closed with HTTP 401
     }
-  } catch (e) {
-    // If fetching session fails, proceed with request (backend will handle unauthenticated error)
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+// Bounded retries strictly for idempotent GET/HEAD requests + single 401 token refresh
+apiClient.interceptors.response.use(
+  (response) => {
+    notifyColdStart(false);
+    return response;
+  },
+  async (error: AxiosError) => {
+    const config = error.config as RetryableConfig | undefined;
+    if (!config) {
+      return Promise.reject(error);
+    }
+
+    const canRetryIdempotent = isIdempotentMethod(config.method);
+
+    // 1. Single JWT refresh & retry on 401 for idempotent requests
+    if (error.response?.status === 401 && canRetryIdempotent && !config._authRefreshed) {
+      config._authRefreshed = true;
+      const freshToken = await getAuthToken(true);
+      if (freshToken) {
+        config.headers.Authorization = `Bearer ${freshToken}`;
+        return apiClient.request(config);
+      }
+    }
+
+    // 2. Bounded backoff retry for Render/Neon cold starts — NEVER for non-idempotent POST/DELETE
+    const retryCount = config._retryCount ?? 0;
+    if (canRetryIdempotent && isTransientError(error) && retryCount < MAX_IDEMPOTENT_RETRIES) {
+      config._retryCount = retryCount + 1;
+      notifyColdStart(true);
+      const delayMs = 2000 * Math.pow(2, retryCount);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return apiClient.request(config);
+    }
+
+    notifyColdStart(false);
+    return Promise.reject(error);
   }
-  return config;
-}, (error) => {
-  return Promise.reject(error);
-});
+);
 
 export const apiService = {
   getHealth: async (): Promise<HealthStatus> => {
@@ -131,6 +207,11 @@ export const apiService = {
 
   clearHistory: async (datasetId: string): Promise<{ dataset_id: string; message: string; cleared_records: number }> => {
     const response = await apiClient.post<{ dataset_id: string; message: string; cleared_records: number }>(`/history/${datasetId}/clear`);
+    return response.data;
+  },
+
+  deleteDataset: async (datasetId: string): Promise<{ dataset_id: string; message: string; deleted_records: number; storage_deleted: boolean }> => {
+    const response = await apiClient.delete<{ dataset_id: string; message: string; deleted_records: number; storage_deleted: boolean }>(`/datasets/${datasetId}`);
     return response.data;
   },
 

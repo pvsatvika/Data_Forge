@@ -1,152 +1,122 @@
-# DataForge — Production Deployment Guide & Zero-Cost Architecture Specification
+# DataForge — Production Deployment Guide & Zero-Cost Neon Architecture
 
 ---
 
 ## 1. System Architecture
 
-DataForge is engineered for **$0 operating cost** deployment using enterprise-grade free tier hosting services:
+DataForge targets **$0/month recurring hosting cost** using free tiers with automatic wake-up after inactivity:
 
 ```mermaid
 flowchart TD
-    User["User Browser / Client"] -->|HTTPS Requests| Vercel["Vercel Hobby (Frontend SPA)"]
-    User -->|Supabase Auth JWT| SupabaseAuth["Supabase Auth (Authentication & Session)"]
-    User -->|Authenticated API Calls| Render["Render Free Web Service (FastAPI Backend)"]
-    
-    Render -->|SQL Queries via SQLAlchemy| SupabaseDB["Supabase Postgres DB (Metadata & Logs)"]
-    Render -->|S3 API / Storage SDK| SupabaseStorage["Supabase Object Storage (Baselines & Parquet)"]
-    Render -->|JSON Prompts| Groq["Groq Cloud Free Tier (openai/gpt-oss-120b)"]
+    User["User Browser"] -->|HTTPS SPA| Vercel["Vercel Hobby (React + Vite)"]
+    User -->|Email + Password / OTP / EdDSA JWT| NeonAuth["Neon Managed Better Auth"]
+    User -->|Authenticated Bearer JWT| Render["Render Free Web Service (FastAPI / Uvicorn)"]
+
+    Render -->|JWKS Verify EdDSA| NeonAuth
+    Render -->|SQLAlchemy + psycopg v3 (pooled)| NeonDB["Neon PostgreSQL (neondb, public schema)"]
+    Render -->|Boto3 S3 path-style| NeonStore["Neon Object Storage (private bucket)"]
+    Render -->|JSON Completions| Groq["Groq Free Tier (openai/gpt-oss-120b)"]
 ```
 
-* **Frontend Hosting**: Vercel Hobby Tier (Static SPA build with Vite + React + Tailwind CSS).
-* **Backend Hosting**: Render Free Web Service (FastAPI / Uvicorn Python application).
-* **Database & Metadata Store**: Supabase Free Tier Postgres (`DATABASE_URL`).
-* **File & Parquet Persistence**: Supabase Object Storage (1 GB free persistent storage).
-* **AI Analysis Engine**: Groq Cloud Free Tier (`openai/gpt-oss-120b`).
+- **Frontend Hosting:** Vercel Hobby (`https://data-forge-phi-six.vercel.app`)
+- **Backend Hosting:** Render Free Web Service (`https://data-forge-h7eg.onrender.com/api/v1`)
+- **Database:** Neon PostgreSQL (`1 GB` free, scales to zero after 5 min idle, auto-wakes on query)
+- **Authentication:** Neon Managed Better Auth (`60,000 MAU` free, `EdDSA` JWTs, OTP email verification on shared SMTP)
+- **Object Storage:** Neon Object Storage (`5 GB` free private S3-compatible bucket via `boto3`, portable to Cloudflare R2 / AWS S3 via env vars)
+- **AI Engine:** Groq Free Tier (`openai/gpt-oss-120b`, `100 RPD` / `8,000 TPM`)
 
 ---
 
-## 2. Prerequisites & Environment Matrix
+## 2. Environment Variable Matrix (Placeholders Only)
 
 ### Backend Environment Variables (Render Web Service)
 
-| Variable Name | Type | Description | Production Example Placeholder |
-| :--- | :---: | :--- | :--- |
-| `ENVIRONMENT` | string | Execution environment mode | `production` |
-| `PROJECT_NAME` | string | API title | `"Data Forge API"` |
-| `DEBUG` | boolean | Debug mode flag (disable in production) | `false` |
-| `STORAGE_MODE` | string | Storage provider mode (`local`, `supabase`, `auto`) | `supabase` |
-| `SUPABASE_STORAGE_BUCKET` | string | Supabase Storage bucket identifier | `data-forge-storage` |
-| `SUPABASE_SERVICE_ROLE_KEY` | secret | Supabase Service Role Key (Backend Storage API) | `ey...` |
-| `GROQ_API_KEY` | secret | Backend-only Groq API key | `gsk_...` |
-| `GROQ_MODEL` | string | Active Groq model identifier | `openai/gpt-oss-120b` |
-| `SUPABASE_URL` | string | Supabase project URL | `https://your-project.supabase.co` |
-| `SUPABASE_JWT_SECRET` | secret | Supabase JWT verification secret | `your-supabase-jwt-secret` |
-| `SUPABASE_AUDIENCE` | string | Expected JWT audience | `authenticated` |
-| `DATABASE_URL` | secret | Supabase Postgres connection string | `postgresql://postgres:...@db.xxx.supabase.co:5432/postgres` |
-| `CORS_ORIGINS` | JSON list | Allowed frontend origin domains | `["https://dataforge.vercel.app"]` |
-| `MAX_UPLOAD_SIZE_MB` | integer | Max upload file size limit | `25` |
+| Variable | Description | Placeholder |
+| :--- | :--- | :--- |
+| `ENVIRONMENT` | Execution mode | `production` |
+| `DEBUG` | Disable in production | `false` |
+| `DATABASE_URL` | Neon pooled Postgres URL (`-pooler`) | `postgresql://neondb_owner:...@ep-...-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require` |
+| `DIRECT_DATABASE_URL` | Neon direct Postgres URL (for Alembic DDL) | `postgresql://neondb_owner:...@ep-....us-east-2.aws.neon.tech/neondb?sslmode=require` |
+| `NEON_AUTH_URL` | Managed Better Auth base URL | `https://YOUR-AUTH-ENDPOINT.neonauth.us-east-2.aws.neon.tech/neondb/auth` |
+| `NEON_JWKS_URL` | JWKS public key URL (`EdDSA`) | `https://YOUR-AUTH-ENDPOINT.neonauth.us-east-2.aws.neon.tech/neondb/auth/.well-known/jwks.json` |
+| `NEON_AUTH_ISSUER` | Expected JWT `iss` claim (verified from real session) | `https://YOUR-AUTH-ENDPOINT.neonauth.us-east-2.aws.neon.tech` |
+| `NEON_AUTH_AUDIENCE` | Expected JWT `aud` claim (verified from real session) | `https://YOUR-AUTH-ENDPOINT.neonauth.us-east-2.aws.neon.tech` |
+| `STORAGE_MODE` | Storage adapter (`local` or `s3`) | `s3` |
+| `AWS_ENDPOINT_URL_S3` | Branch S3 endpoint | `https://YOUR-BRANCH-ID.storage.us-east-2.aws.neon.tech` |
+| `AWS_ACCESS_KEY_ID` | Storage access key (`storage:read` + `storage:write`) | `YOUR_ACCESS_KEY_ID` |
+| `AWS_SECRET_ACCESS_KEY` | Storage secret key | `YOUR_SECRET_ACCESS_KEY` |
+| `AWS_REGION` | Storage region | `us-east-2` |
+| `S3_BUCKET_NAME` | Private bucket name | `data-forge-datasets` |
+| `GROQ_API_KEY` | Backend-only Groq API key | `your_groq_api_key_here` |
+| `GROQ_MODEL` | Active Groq model | `openai/gpt-oss-120b` |
+| `MAX_UPLOAD_SIZE_MB` | Max upload size limit | `25` |
+| `RATE_LIMIT_ENABLED` | Enable burst + durable DB daily quotas | `true` |
+| `CORS_ORIGINS` | Allowed frontend origins (JSON list) | `["https://data-forge-phi-six.vercel.app"]` |
 
 > [!CAUTION]
-> Never set `GROQ_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, or `SUPABASE_JWT_SECRET` in frontend environment files or client bundles.
-
----
+> Never set `DATABASE_URL`, `DIRECT_DATABASE_URL`, `AWS_SECRET_ACCESS_KEY`, or `GROQ_API_KEY` in frontend env files or Vercel.
 
 ### Frontend Environment Variables (Vercel Project)
 
-| Variable Name | Type | Description | Production Example Placeholder |
-| :--- | :---: | :--- | :--- |
-| `VITE_API_BASE_URL` | public | Backend API endpoint URL | `https://dataforge-backend.onrender.com/api/v1` |
-| `VITE_SUPABASE_URL` | public | Public Supabase project URL | `https://your-project.supabase.co` |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | public | Public Supabase anon key | `your-supabase-anon-key` |
+| Variable | Description | Placeholder |
+| :--- | :--- | :--- |
+| `VITE_API_BASE_URL` | Backend API URL | `https://data-forge-h7eg.onrender.com/api/v1` |
+| `VITE_NEON_AUTH_URL` | Public Neon Better Auth URL | `https://YOUR-AUTH-ENDPOINT.neonauth.us-east-2.aws.neon.tech/neondb/auth` |
 
 ---
 
-## 3. Storage & Data Persistence Migration Plan
+## 3. Local Development & Migration Commands
 
-### Persistence Challenge
-Render Free Web Services feature an **ephemeral container filesystem**. Any files stored locally in `./data/storage` or `./data/uploads` are destroyed whenever Render restarts, redeploys, or spins down due to inactivity.
+### Run Database Migrations (Uses `DIRECT_DATABASE_URL`, `public` schema only)
+```powershell
+cd C:\Projects\Data_Forge\backend
+$env:ENV_FILE = ".env.neon"
+.\venv\Scripts\python.exe -m alembic upgrade head
+.\venv\Scripts\python.exe -m alembic current
+```
 
-### Migration Solution ($0 Zero Cost)
-1. **Metadata Persistence**: Change `DATABASE_URL` from SQLite (`sqlite:///./data/storage/data_forge.db`) to **Supabase Postgres**. SQLAlchemy automatically creates and manages all tables (`datasets`, `versions`, `change_logs`, `rollback_events`, `analyses`, `cleaning_plans`).
-2. **Parquet & Upload File Persistence**: Route uploaded baseline files and versioned Parquet files into a dedicated bucket in **Supabase Storage** (`data-forge-storage`). Supabase Free Tier provides 1 GB of permanent object storage at $0.
+### Start Local Backend with Neon Configuration
+```powershell
+cd C:\Projects\Data_Forge\backend
+$env:ENV_FILE = ".env.neon"
+.\venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
 
-### Supabase Storage Bucket Setup Steps (One-Time Manual Step)
-1. Open the [Supabase Dashboard](https://supabase.com/dashboard) for your project.
-2. Go to **Storage** -> **Buckets**.
-3. Click **New Bucket**.
-4. Set **Bucket Name**: `data-forge-storage`.
-5. Keep **Public Bucket**: **OFF / Unchecked** (Private bucket for dataset security).
-6. Click **Save**.
-7. In project settings (**API** tab), copy the **`service_role` secret key** and set it as `SUPABASE_SERVICE_ROLE_KEY` in Render environment variables.
+### Start Local Frontend with Neon Mode
+```powershell
+cd C:\Projects\Data_Forge\frontend
+npm run dev:neon
+```
 
-
----
-
-## 4. Backend Deployment Steps (Render Free Web Service)
-
-1. Sign in to [Render](https://render.com/) and click **New +** -> **Web Service**.
-2. Connect your GitHub repository (`Data_Forge`).
-3. Set the following build and start configurations:
-   * **Root Directory**: `backend`
-   * **Environment**: `Python 3`
-   * **Build Command**: `pip install -r requirements.txt`
-   * **Start Command**: `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. In the **Environment Variables** section, enter all required backend variables.
-5. Set the Health Check Path to: `/api/v1/health`.
+### Build Frontend (Neon Mode)
+```powershell
+cd C:\Projects\Data_Forge\frontend
+npm run build:neon
+```
 
 ---
 
-## 5. Frontend Deployment Steps (Vercel Hobby)
+## 4. Security & Quota Architecture
 
-1. Sign in to [Vercel](https://vercel.com/) and click **Add New...** -> **Project**.
-2. Import the `Data_Forge` GitHub repository.
-3. Set the project settings:
-   * **Framework Preset**: `Vite`
-   * **Root Directory**: `frontend`
-   * **Build Command**: `npm run build`
-   * **Output Directory**: `dist`
-4. Add environment variables: `VITE_API_BASE_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`.
-5. Ensure `vercel.json` is present for SPA routing fallback:
-   ```json
-   {
-     "rewrites": [
-       { "source": "/(.*)", "destination": "/index.html" }
-     ]
-   }
-   ```
+- **Strict fail-closed JWT verification:** Only `EdDSA` (`Ed25519`) tokens signed by `NEON_JWKS_URL` with matching `iss`, `aud`, `exp`, and non-empty `sub` are accepted. Missing server config fails closed with `HTTP 401`.
+- **Ownership enforcement:** `datasets.owner_id` is `NOT NULL` and stores the verified JWT `sub`. Automatic adoption of unowned datasets is disabled in all environments. Cross-user access returns `HTTP 404` on all endpoints.
+- **Durable daily quota protection:** `quota_usage` table enforces per-user, per-IP (SHA-256 hashed), and global daily caps across Render restarts for `/upload`, `/analyze`, and `/download`, paired with `slowapi` per-minute burst limits.
+- **Cold-start resilience:** SQLAlchemy uses `pool_pre_ping=True`, `pool_recycle=300`, `prepare_threshold=None` (PgBouncer safe), and bounded startup retries. The frontend retries only idempotent `GET`/`HEAD` requests (never `POST`/`DELETE`).
 
 ---
 
-## 6. Health Check Probe
+## 5. Free-Tier Operating Notes
 
-The backend exposes an unauthenticated health probe:
-
-* **Endpoint**: `GET /api/v1/health`
-* **Response**:
-  ```json
-  {
-    "status": "healthy",
-    "version": "0.1.0",
-    "database": "connected"
-  }
-  ```
-* **Security Guarantee**: Contains no credentials, environment secrets, or internal server paths.
+- **Render Free:** Sleeps after 15 minutes idle (`~1 min` cold start); `750` instance hours/month.
+- **Neon Postgres:** Scales to zero after 5 minutes idle (`<1s` wake); `1 GB` storage, `100 CU-hrs/mo`, `5 GB` shared public transfer/month.
+- **Neon Object Storage (Beta Preview):** `5 GB` private storage/project; egress shares project's `5 GB/mo` transfer. Keep `STORAGE_MODE=s3` portable to switch providers via env vars if limits change.
+- **Groq Free:** `openai/gpt-oss-120b` (`100 RPD`, `8,000 TPM` live-verified).
+- **Neon Shared SMTP:** Supports numeric OTP verification codes (5-min expiry); click-through links require custom SMTP.
 
 ---
 
-## 7. Zero-Cost Operating Limitations
+## 6. Rollback Strategy
 
-* **Render Free Service Spin-Down**: Free Render web services automatically sleep after 15 minutes of inactivity. The first request after sleep takes 30–50 seconds to cold start.
-* **Supabase Free Limits**: 500 MB Postgres database storage, 1 GB Object Storage, 50,000 monthly active auth users.
-* **Groq Developer Limits**: Free tier rate limits (RPM/TPM) apply to `openai/gpt-oss-120b`.
-
----
-
-## 8. Post-Deployment Security Checklist
-
-- [x] `GROQ_API_KEY` is not present in frontend code or Vite environment.
-- [x] `.env` files are added to `.gitignore` and excluded from repository commits.
-- [x] CORS configuration enforces explicit origin domains (`CORS_ORIGINS`).
-- [x] Authenticated dataset download endpoints require Supabase Bearer JWT tokens.
-- [x] User dataset ownership is enforced across all API endpoints.
-- [x] SPA fallback rewrite rules prevent 404s on direct route navigation.
+1. Keep the previous commit (`dbb0e24`) and saved legacy environment variable names offline until production cutover is verified.
+2. If cutover fails: revert Render and Vercel deployments to `dbb0e24` and restore the previous environment variables.
+3. No destructive operations are run against existing Supabase resources during transition.

@@ -1,6 +1,5 @@
-import io
 import hashlib
-import json
+import io
 import uuid
 from pathlib import Path
 from datetime import datetime
@@ -13,11 +12,38 @@ from app.db.models import DatasetModel, VersionModel, ChangeLogModel, RollbackEv
 from app.models.schemas import CellDiffRecord
 from app.storage.service import storage_service, StorageServiceError
 
+
+class DatasetDeletingError(ValueError):
+    """Raised when an in-flight versioning operation detects dataset deletion has begun."""
+    pass
+
+
+def _assert_dataset_active(db: Session, dataset_id: str, *, for_update: bool = False) -> DatasetModel:
+    """
+    Re-read the dataset row directly from the database (using populate_existing and optional
+    FOR UPDATE on Postgres) to prevent in-flight processing requests from seeing stale
+    identity-map state and recreating storage objects or child rows after a concurrent DELETE
+    marks status='deleting' or removes the row.
+    """
+    query = (
+        db.query(DatasetModel)
+        .filter(DatasetModel.id == dataset_id)
+        .populate_existing()
+    )
+    if for_update and db.bind is not None and db.bind.dialect.name != "sqlite":
+        query = query.with_for_update()
+    row = query.first()
+    if row is None or row.status == "deleting":
+        raise DatasetDeletingError("Dataset deletion is in progress; operation aborted.")
+    return row
+
+
 def get_dataset_versions_dir(dataset_id: str) -> Path:
     """Get path to versions storage directory for dataset."""
     versions_dir = settings.STORAGE_DIR / dataset_id / "versions"
     versions_dir.mkdir(parents=True, exist_ok=True)
     return versions_dir
+
 
 def calculate_file_sha256(file_path: Union[str, Path]) -> str:
     """Calculate SHA-256 hash of a file on disk or in storage."""
@@ -34,6 +60,7 @@ def calculate_file_sha256(file_path: Union[str, Path]) -> str:
             return hashlib.sha256(data).hexdigest()
         except Exception:
             return ""
+
 
 def prepare_dataframe_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -54,7 +81,6 @@ def prepare_dataframe_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
             except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
                 df_out[col] = df_out[col].apply(lambda x: None if pd.isna(x) else str(x))
 
-    # Comprehensive fallback verification for table serialization
     try:
         pa.Table.from_pandas(df_out)
     except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
@@ -64,10 +90,15 @@ def prepare_dataframe_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
 
     return df_out
 
+
 def ensure_version_zero(db: Session, dataset: DatasetModel, df_orig: pd.DataFrame) -> VersionModel:
     """
     Ensure Version 0 (Original version) is created and stored as Parquet.
+    Guards both before upload and before commit against concurrent deletion,
+    removing the newly uploaded object if deletion began mid-flight.
     """
+    _assert_dataset_active(db, dataset.id)
+
     v0_record = (
         db.query(VersionModel)
         .filter(VersionModel.dataset_id == dataset.id, VersionModel.version_number == 0)
@@ -77,8 +108,6 @@ def ensure_version_zero(db: Session, dataset: DatasetModel, df_orig: pd.DataFram
         return v0_record
 
     object_path = storage_service.get_version_object_path(dataset.id, 0)
-
-    # Safely prepare dataframe copy for Parquet serialization
     df_v0 = prepare_dataframe_for_parquet(df_orig)
 
     try:
@@ -89,10 +118,18 @@ def ensure_version_zero(db: Session, dataset: DatasetModel, df_orig: pd.DataFram
         stored_path = storage_service.upload_bytes_sync(
             object_path=object_path,
             data=parquet_bytes,
-            content_type="application/x-parquet"
+            content_type="application/x-parquet",
         )
     except Exception as e:
         raise ValueError(f"Failed to write Version 0 Parquet file: {str(e)}")
+
+    # Re-verify under row lock before committing metadata; clean up uploaded object if deleting started
+    try:
+        _assert_dataset_active(db, dataset.id, for_update=True)
+    except DatasetDeletingError:
+        db.rollback()
+        storage_service.delete_object_sync(stored_path)
+        raise
 
     v0 = VersionModel(
         id=f"ver_{uuid.uuid4().hex[:12]}",
@@ -105,7 +142,7 @@ def ensure_version_zero(db: Session, dataset: DatasetModel, df_orig: pd.DataFram
         column_count=len(df_orig.columns),
         created_at=dataset.upload_timestamp or datetime.utcnow(),
         pipeline_id="original_ingestion",
-        status="active"
+        status="active",
     )
 
     try:
@@ -119,21 +156,23 @@ def ensure_version_zero(db: Session, dataset: DatasetModel, df_orig: pd.DataFram
 
     return v0
 
+
 def commit_new_version(
     db: Session,
     dataset: DatasetModel,
     df_cleaned: pd.DataFrame,
     plan_id: str,
-    cell_diffs: List[CellDiffRecord]
+    cell_diffs: List[CellDiffRecord],
 ) -> VersionModel:
     """
     Commit transformed DataFrame as a new immutable Parquet dataset version.
-    Updates DatasetModel.current_version and records ChangeLog entries.
+    Guards both before upload and before commit against concurrent deletion,
+    rolling back DB rows and deleting the newly uploaded object if deletion began mid-flight.
     """
-    new_version_num = dataset.current_version + 1
+    live_dataset = _assert_dataset_active(db, dataset.id)
+    new_version_num = live_dataset.current_version + 1
     object_path = storage_service.get_version_object_path(dataset.id, new_version_num)
 
-    # Safely prepare dataframe copy for Parquet serialization
     df_to_save = prepare_dataframe_for_parquet(df_cleaned)
 
     try:
@@ -144,15 +183,22 @@ def commit_new_version(
         stored_path = storage_service.upload_bytes_sync(
             object_path=object_path,
             data=parquet_bytes,
-            content_type="application/x-parquet"
+            content_type="application/x-parquet",
         )
     except Exception as e:
         raise ValueError(f"Failed to write Version {new_version_num} Parquet file: {str(e)}")
 
-    # Find parent version record
+    # Re-verify under row lock before persisting version & change logs
+    try:
+        locked_dataset = _assert_dataset_active(db, dataset.id, for_update=True)
+    except DatasetDeletingError:
+        db.rollback()
+        storage_service.delete_object_sync(stored_path)
+        raise
+
     parent_v = (
         db.query(VersionModel)
-        .filter(VersionModel.dataset_id == dataset.id, VersionModel.version_number == dataset.current_version)
+        .filter(VersionModel.dataset_id == dataset.id, VersionModel.version_number == locked_dataset.current_version)
         .first()
     )
 
@@ -167,48 +213,54 @@ def commit_new_version(
         column_count=len(df_cleaned.columns),
         created_at=datetime.utcnow(),
         pipeline_id=plan_id,
-        status="active"
+        status="active",
     )
 
-    db.add(new_version)
+    try:
+        db.add(new_version)
 
-    # Persist Change Log entries for cell diffs (up to safe max 100)
-    for diff in cell_diffs[:100]:
-        cl = ChangeLogModel(
-            id=f"cl_{uuid.uuid4().hex[:12]}",
-            dataset_id=dataset.id,
-            version_id=new_version.id,
-            plan_id=plan_id,
-            row_identifier=diff.row_index,
-            column_name=diff.column_name,
-            old_value=diff.old_value,
-            new_value=diff.new_value,
-            operation=diff.operation,
-            timestamp=datetime.utcnow()
-        )
-        db.add(cl)
+        for diff in cell_diffs[:100]:
+            cl = ChangeLogModel(
+                id=f"cl_{uuid.uuid4().hex[:12]}",
+                dataset_id=dataset.id,
+                version_id=new_version.id,
+                plan_id=plan_id,
+                row_identifier=diff.row_index,
+                column_name=diff.column_name,
+                old_value=diff.old_value,
+                new_value=diff.new_value,
+                operation=diff.operation,
+                timestamp=datetime.utcnow(),
+            )
+            db.add(cl)
 
-    # Update dataset current version
-    dataset.current_version = new_version_num
-    dataset.status = f"version_{new_version_num}"
-    dataset.row_count = len(df_cleaned)
-    dataset.column_count = len(df_cleaned.columns)
+        locked_dataset.current_version = new_version_num
+        locked_dataset.status = f"version_{new_version_num}"
+        locked_dataset.row_count = len(df_cleaned)
+        locked_dataset.column_count = len(df_cleaned.columns)
 
-    db.commit()
-    db.refresh(new_version)
+        db.commit()
+        db.refresh(new_version)
+    except Exception as e:
+        db.rollback()
+        storage_service.delete_object_sync(stored_path)
+        raise ValueError(f"Database error committing Version {new_version_num} record: {str(e)}")
+
     return new_version
+
 
 def perform_rollback(
     db: Session,
     dataset: DatasetModel,
     target_version: int,
-    reason: Optional[str] = None
+    reason: Optional[str] = None,
 ) -> Tuple[DatasetModel, VersionModel]:
     """
     Safely rollback active dataset version to target_version.
-    Verifies storage existence and SHA-256 integrity before changing active version.
-    Does NOT delete newer versions or files.
+    Verifies storage existence, SHA-256 integrity, and active non-deleting status.
     """
+    _assert_dataset_active(db, dataset.id)
+
     target_ver_record = (
         db.query(VersionModel)
         .filter(VersionModel.dataset_id == dataset.id, VersionModel.version_number == target_version)
@@ -223,31 +275,28 @@ def perform_rollback(
     except StorageServiceError:
         raise ValueError(f"Parquet storage file for Version {target_version} is missing from storage.")
 
-    # Integrity verification via SHA-256
     current_hash = hashlib.sha256(parquet_bytes).hexdigest()
     if current_hash != target_ver_record.sha256:
         raise ValueError(f"Integrity check failed: SHA-256 hash mismatch for Version {target_version}.")
 
-    from_ver = dataset.current_version
+    locked_dataset = _assert_dataset_active(db, dataset.id, for_update=True)
+    from_ver = locked_dataset.current_version
 
-    # Update active version
-    dataset.current_version = target_version
-    dataset.status = f"version_{target_version}" if target_version > 0 else "original"
-    dataset.row_count = target_ver_record.row_count
-    dataset.column_count = target_ver_record.column_count
+    locked_dataset.current_version = target_version
+    locked_dataset.status = f"version_{target_version}" if target_version > 0 else "original"
+    locked_dataset.row_count = target_ver_record.row_count
+    locked_dataset.column_count = target_ver_record.column_count
 
-    # Record Rollback Event
     event = RollbackEventModel(
         id=f"rb_{uuid.uuid4().hex[:12]}",
         dataset_id=dataset.id,
         from_version=from_ver,
         to_version=target_version,
         timestamp=datetime.utcnow(),
-        reason=reason
+        reason=reason,
     )
     db.add(event)
 
     db.commit()
-    db.refresh(dataset)
-    return dataset, target_ver_record
-
+    db.refresh(locked_dataset)
+    return locked_dataset, target_ver_record

@@ -63,6 +63,22 @@ https://data-forge-h7eg.onrender.com/docs
 
 https://data-forge-h7eg.onrender.com/api/v1/health
 
+### Local Quick Start (Neon Migration Branch)
+
+```powershell
+# 1. Backend (loads backend/.env.neon without overwriting backend/.env)
+cd backend
+$env:ENV_FILE = ".env.neon"
+.\venv\Scripts\python.exe -m alembic upgrade head
+.\venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+
+# 2. Frontend (loads frontend/.env.neon via Vite --mode neon)
+cd frontend
+npm run dev:neon
+```
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for the complete architecture, environment variable matrix, quota limits, and rollback guide.
+
 ---
 
 # Problem Statement

@@ -1,9 +1,11 @@
+import { useEffect, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Navbar } from './components/Navbar';
 import { useHealth } from './hooks/useDataset';
+import { subscribeColdStart } from './services/api';
 
 import { LandingPage } from './pages/Landing';
 import { LoginPage } from './pages/Login';
@@ -19,10 +21,21 @@ import { HistoryPage } from './pages/History';
 
 const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { health, loading } = useHealth();
+  const [waking, setWaking] = useState(false);
+
+  useEffect(() => {
+    return subscribeColdStart(setWaking);
+  }, []);
 
   return (
     <div className="min-h-screen bg-[#F6F4F0] dark:bg-[#121114] text-[#2B2827] dark:text-[#F0EDEA] flex flex-col font-sans selection:bg-[#7E454B] selection:text-white transition-colors duration-150">
       <Navbar health={health} loading={loading} />
+
+      {waking && (
+        <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 text-center font-mono text-[11px] text-amber-800 dark:text-amber-300">
+          Waking up backend API server (free tier cold start can take up to 60 seconds). Retrying safely...
+        </div>
+      )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 bg-[#F6F4F0] dark:bg-[#121114] transition-colors duration-150 overflow-y-auto">
         {children}
