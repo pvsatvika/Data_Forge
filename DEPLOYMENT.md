@@ -8,14 +8,14 @@ DataForge targets **$0/month recurring hosting cost** using free tiers with auto
 
 ```mermaid
 flowchart TD
-    User["User Browser"] -->|HTTPS SPA| Vercel["Vercel Hobby (React + Vite)"]
-    User -->|Email + Password / OTP / EdDSA JWT| NeonAuth["Neon Managed Better Auth"]
-    User -->|Authenticated Bearer JWT| Render["Render Free Web Service (FastAPI / Uvicorn)"]
+    User["User Browser"] -->|"HTTPS SPA"| Vercel["Vercel Hobby (React + Vite)"]
+    User -->|"Email + Password / OTP / EdDSA JWT"| NeonAuth["Neon Managed Better Auth"]
+    User -->|"Authenticated Bearer JWT"| Render["Render Free Web Service (FastAPI / Uvicorn)"]
 
-    Render -->|JWKS Verify EdDSA| NeonAuth
-    Render -->|SQLAlchemy + psycopg v3 (pooled)| NeonDB["Neon PostgreSQL (neondb, public schema)"]
-    Render -->|Boto3 S3 path-style| NeonStore["Neon Object Storage (private bucket)"]
-    Render -->|JSON Completions| Groq["Groq Free Tier (openai/gpt-oss-120b)"]
+    Render -->|"JWKS Verify EdDSA"| NeonAuth
+    Render -->|"SQLAlchemy + psycopg v3 (pooled)"| NeonDB["Neon PostgreSQL (neondb, public schema)"]
+    Render -->|"Boto3 S3 path-style"| NeonStore["Neon Object Storage (private bucket)"]
+    Render -->|"JSON Completions"| Groq["Groq Free Tier (openai/gpt-oss-120b)"]
 ```
 
 - **Frontend Hosting:** Vercel Hobby (`https://data-forge-phi-six.vercel.app`)
@@ -117,6 +117,7 @@ npm run build:neon
 
 ## 6. Rollback Strategy
 
-1. Keep the previous commit (`dbb0e24`) and saved legacy environment variable names offline until production cutover is verified.
-2. If cutover fails: revert Render and Vercel deployments to `dbb0e24` and restore the previous environment variables.
-3. No destructive operations are run against existing Supabase resources during transition.
+Data Forge has completed the production deployment to Neon (`b3c35d7`). Production authentication is verified; full end-to-end production workflow verification is pending.
+
+1. Preserve the pre-migration commit (`dbb0e24`) and legacy Supabase environment variables/project untouched for at least 14 days as rollback insurance.
+2. For the complete coordinated Render + Vercel rollback procedure, backup steps (`pg_dump`), and post-rollback checklist, see [docs/ROLLBACK_PLAN.md](docs/ROLLBACK_PLAN.md).
